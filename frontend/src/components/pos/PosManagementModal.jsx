@@ -175,7 +175,7 @@ export default function PosManagementModal({
         <div className="flex-1 overflow-y-auto p-5">
           {activeTab === 'menu' && isManager && (
             <MenuCatalogTab
-              actorRole={staff.role}
+              actor={staff}
               onCatalogUpdated={onCatalogUpdated}
               setError={setError}
               setFeedback={setFeedback}
@@ -202,7 +202,7 @@ export default function PosManagementModal({
 
           {activeTab === 'settings' && isManager && (
             <SettingsTab
-              actorRole={staff.role}
+              actor={staff}
               onSettingsUpdated={onSettingsUpdated}
               setError={setError}
               setFeedback={setFeedback}
@@ -218,7 +218,8 @@ export default function PosManagementModal({
 /* TAB 1: MENU & CATEGORIES (INTEGER PAISE)                                   */
 /* ========================================================================== */
 
-function MenuCatalogTab({ actorRole, onCatalogUpdated, setError, setFeedback }) {
+function MenuCatalogTab({ actor, onCatalogUpdated, setError, setFeedback }) {
+  const actorOptions = { actorRole: actor?.role, actorId: actor?.id };
   const [categories, setCategories] = useState([]);
   const [items, setItems] = useState([]);
   const [itemSearch, setItemSearch] = useState('');
@@ -259,7 +260,7 @@ function MenuCatalogTab({ actorRole, onCatalogUpdated, setError, setFeedback }) 
     setError(null);
     setFeedback(null);
     try {
-      await saveLocalCategory(catForm, { actorRole });
+      await saveLocalCategory(catForm, actorOptions);
       setCatForm({ id: null, name: '', hindiName: '', displayOrder: categories.length + 2 });
       await loadData();
       onCatalogUpdated?.();
@@ -273,7 +274,7 @@ function MenuCatalogTab({ actorRole, onCatalogUpdated, setError, setFeedback }) 
     setError(null);
     setFeedback(null);
     try {
-      await deleteLocalCategory(catId, { actorRole });
+      await deleteLocalCategory(catId, actorOptions);
       await loadData();
       onCatalogUpdated?.();
       setFeedback('Category removed.');
@@ -294,7 +295,7 @@ function MenuCatalogTab({ actorRole, onCatalogUpdated, setError, setFeedback }) 
           categoryId: Number(itemForm.categoryId),
           pricePaise,
         },
-        { actorRole }
+        actorOptions
       );
       setItemForm({
         id: null,
@@ -316,7 +317,7 @@ function MenuCatalogTab({ actorRole, onCatalogUpdated, setError, setFeedback }) 
   const handleToggleAvailability = async (item) => {
     setError(null);
     try {
-      await toggleLocalMenuItemAvailability(item.id, !item.available, { actorRole });
+      await toggleLocalMenuItemAvailability(item.id, !item.available, actorOptions);
       await loadData();
       onCatalogUpdated?.();
     } catch (err) {
@@ -328,7 +329,7 @@ function MenuCatalogTab({ actorRole, onCatalogUpdated, setError, setFeedback }) 
     setError(null);
     setFeedback(null);
     try {
-      await deleteLocalMenuItem(itemId, { actorRole });
+      await deleteLocalMenuItem(itemId, actorOptions);
       await loadData();
       onCatalogUpdated?.();
       setFeedback('Menu item deleted. Historical bills remain untouched.');
@@ -1031,7 +1032,7 @@ function StaffTab({ actor, onStaffChanged, setError, setFeedback }) {
 /* TAB 4: LOCAL STORE SETTINGS (MANAGER ONLY, NO FAKE BUSINESS DATA)          */
 /* ========================================================================== */
 
-function SettingsTab({ actorRole, onSettingsUpdated, setError, setFeedback }) {
+function SettingsTab({ actor, onSettingsUpdated, setError, setFeedback }) {
   const [form, setForm] = useState({
     restaurantName: '',
     tagline: '',
@@ -1065,7 +1066,7 @@ function SettingsTab({ actorRole, onSettingsUpdated, setError, setFeedback }) {
     setError(null);
     setFeedback(null);
     try {
-      const saved = await saveLocalRestaurantSettings(form, { actorRole });
+      const saved = await saveLocalRestaurantSettings(form, { actorRole: actor?.role, actorId: actor?.id });
       setForm({
         restaurantName: saved.restaurantName || '',
         tagline: saved.tagline || '',

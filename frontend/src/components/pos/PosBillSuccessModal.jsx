@@ -3,32 +3,19 @@ import {
   CheckCircle2,
   Printer,
   PlusCircle,
-  Share2,
-  ExternalLink,
-  Receipt,
-  FileText,
-  User,
-  Phone,
-  Clock,
   AlertCircle,
   Download,
   Loader2,
+  AlertTriangle,
 } from 'lucide-react';
-import * as posApi from '../../services/posApi';
+import { getLocalRestaurantSettings, buildReceiptPayloadFromBill } from '../../db/posDatabase';
 import { downloadReceiptPdf } from '../../utils/receiptPdfGenerator';
 
 /**
- * POS Completed Bill / Invoice Success Modal (Phase 5.2)
- *
- * Implements:
- * - Authoritative bill display from backend BillResponse
- * - Unique thread-safe sequence bill number (e.g. TSS-20261113-0001)
- * - Display of authoritative backend-calculated financials
- * - Comparison with previewed amount to highlight any difference
- * - Direct WhatsApp digital invoice link (if customer phone was provided)
- * - Public invoice view link
- * - Explicit "Start New Order" action (cart is preserved until this deliberate click)
- * - Direct trigger to view/print ESC/POS thermal receipt
+ * Local-Authoritative POS Bill Success Modal (Phase 6C)
+ * Displays the finalized IndexedDB bill number, payment status (PAID vs PENDING_VERIFICATION),
+ * snapshot totals, 58mm PDF download, print preview, optional USB thermal print trigger,
+ * and deliberate Start New Order action.
  */
 export default function PosBillSuccessModal({
   isOpen,
@@ -36,6 +23,7 @@ export default function PosBillSuccessModal({
   previewedTotal,
   onViewReceipt,
   onStartNewOrder,
+  onThermalPrint,
 }) {
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [pdfSuccess, setPdfSuccess] = useState(false);
@@ -43,47 +31,15 @@ export default function PosBillSuccessModal({
 
   if (!isOpen || !bill) return null;
 
+  const paymentStatus = bill.paymentStatus || bill.status || 'PAID';
+  const isPendingVerification = paymentStatus === 'PENDING_VERIFICATION';
+
   const handleDownloadPdf = async () => {
     setDownloadingPdf(true);
     setPdfError(null);
     try {
-      let receiptData;
-      if (bill.id && typeof bill.id === 'number') {
-        receiptData = await posApi.getThermalReceipt(bill.id, '58mm');
-      } else {
-        // Construct offline receipt payload
-        receiptData = {
-          restaurantName: 'THE STATION STORIES',
-          tagline: 'Fast Food & Restaurant',
-          address: 'Railway Station Road, Station Stories',
-          phone: '+91 98765 43210',
-          gstin: '07AAAAA0000A1Z5',
-          billNumber: bill.serverBillNumber || bill.billNumber || bill.localReference,
-          localReference: bill.localReference,
-          isOffline: !bill.serverBillNumber && !bill.billNumber,
-          date: bill.billDate || new Date(bill.createdAt || Date.now()).toISOString().split('T')[0],
-          time: new Date(bill.createdAt || Date.now()).toLocaleTimeString('en-IN'),
-          orderType: bill.orderType,
-          cabinTableRef: bill.cabinTableRef,
-          customerName: bill.customerName,
-          customerPhone: bill.customerPhone,
-          cashierName: bill.cashierName || 'Station Cashier',
-          paymentMethod: bill.paymentMethod || 'CASH',
-          items: (bill.items || []).map((i) => ({
-            name: i.name,
-            quantity: i.quantity,
-            unitPrice: i.unitPrice,
-            subtotal: i.subtotal,
-          })),
-          subtotal: bill.subtotal,
-          discountAmount: bill.discountAmount || 0,
-          taxRate: bill.taxRate || 0,
-          totalTax: bill.totalTax ?? bill.taxAmount ?? 0,
-          grandTotal: bill.grandTotal ?? bill.payableAmount ?? 0,
-          footerText: '*** THANK YOU FOR VISITING! ***',
-          printerWidth: '58mm',
-        };
-      }
+      const settings = await getLocalRestaurantSettings();
+      const receiptData = buildReceiptPayloadFromBill(bill, settings);
       await downloadReceiptPdf(receiptData);
       setPdfSuccess(true);
       setTimeout(() => setPdfSuccess(false), 3500);
@@ -102,19 +58,21 @@ export default function PosBillSuccessModal({
     }).format(val || 0);
   };
 
-  // Compare returned grand total with client previewed amount
   const clientPreviewPaise = Math.round((previewedTotal || 0) * 100);
-  const authoritativePaise = Math.round(Number(bill.grandTotal || 0) * 100);
+  const authoritativePaise = Number.isInteger(bill.grandTotalPaise)
+    ? bill.grandTotalPaise
+    : Math.round(Number(bill.grandTotal || 0) * 100);
   const totalDiffers = clientPreviewPaise !== authoritativePaise;
 
   const createdAtFormatted = bill.createdAt
     ? new Date(bill.createdAt).toLocaleTimeString('en-IN', {
+        timeZone: 'Asia/Kolkata',
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
         hour12: true,
       })
-    : new Date().toLocaleTimeString('en-IN');
+    : '';
 
   return (
     <div
@@ -128,26 +86,42 @@ export default function PosBillSuccessModal({
       >
         {/* Success Header */}
         <div className="p-6 bg-gradient-to-b from-emerald-50 to-white border-b border-lavender-200 text-center space-y-2 shrink-0">
-          <div className="w-14 h-14 rounded-2xl bg-emerald-100 border border-emerald-200 text-emerald-600 flex items-center justify-center mx-auto shadow-xs">
-            <CheckCircle2 className="w-8 h-8 text-emerald-600" />
+          <div
+            className={`w-14 h-14 rounded-2xl border flex items-center justify-center mx-auto shadow-xs ${
+              isPendingVerification
+                ? 'bg-amber-100 border-amber-300 text-amber-700'
+                : 'bg-emerald-100 border-emerald-200 text-emerald-600'
+            }`}
+          >
+            {isPendingVerification ? (
+              <AlertTriangle className="w-8 h-8 text-amber-700" />
+            ) : (
+              <CheckCircle2 className="w-8 h-8 text-emerald-600" />
+            )}
           </div>
 
           <h2 className="font-serif font-bold text-2xl text-plum-royal">
-            Bill Generated Successfully
+            {isPendingVerification ? 'Bill Saved — Pending Verification' : 'Bill Saved Successfully'}
           </h2>
           <div className="flex flex-wrap items-center justify-center gap-2">
             <span className="font-mono text-base font-bold px-3 py-1 rounded-full bg-plum-royal text-gold tracking-wider shadow-xs">
               {bill.billNumber || bill.localReference}
             </span>
-            <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold uppercase tracking-wider">
-              {bill.paymentStatus || 'PAID'}
+            <span
+              className={`text-xs px-2.5 py-0.5 rounded-full font-semibold uppercase tracking-wider ${
+                isPendingVerification
+                  ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                  : 'bg-emerald-100 text-emerald-800'
+              }`}
+            >
+              {paymentStatus.replace('_', ' ')}
             </span>
-            {!bill.billNumber && (
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-bold uppercase tracking-wider">
-                Offline • Pending Sync
-              </span>
-            )}
           </div>
+          {isPendingVerification && (
+            <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3 py-1.5">
+              Payment credit was not confirmed yet. Confirm reference in <strong>Bill History</strong> once payment clears.
+            </p>
+          )}
         </div>
 
         {/* Scrollable Summary Body */}
@@ -237,33 +211,24 @@ export default function PosBillSuccessModal({
             </div>
           </div>
 
-          {/* WhatsApp & Digital Invoice Sharing */}
-          <div className="p-3.5 rounded-2xl bg-lavender-50 border border-lavender-200 space-y-2">
-            <span className="font-semibold text-plum-royal block">Digital Invoice Links:</span>
-            <div className="flex flex-wrap gap-2">
-              {bill.whatsAppShareUrl && (
-                <a
-                  href={bill.whatsAppShareUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] transition-colors shadow-xs"
-                >
-                  <Share2 className="w-3.5 h-3.5" />
-                  <span>Share via WhatsApp</span>
-                </a>
-              )}
-              {bill.publicInvoiceUrl && (
-                <a
-                  href={bill.publicInvoiceUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white hover:bg-lavender-100 text-plum-royal border border-lavender-200 font-semibold text-[11px] transition-colors"
-                >
-                  <ExternalLink className="w-3.5 h-3.5 text-gold" />
-                  <span>Open Public Invoice</span>
-                </a>
-              )}
+          {/* IndexedDB Local UUID & Payment Info */}
+          <div className="p-3 rounded-2xl bg-lavender-50 border border-lavender-200 space-y-1 text-[11px]">
+            <div className="flex justify-between">
+              <span className="text-body-muted">Local UUID:</span>
+              <span className="font-mono text-plum-royal font-semibold">{bill.clientUuid}</span>
             </div>
+            {bill.paymentReference && (
+              <div className="flex justify-between">
+                <span className="text-body-muted">Transaction Reference:</span>
+                <span className="font-mono text-plum-royal font-semibold">{bill.paymentReference}</span>
+              </div>
+            )}
+            {bill.paymentMethod === 'CASH' && bill.changeAmount > 0 && (
+              <div className="flex justify-between text-emerald-800 font-semibold">
+                <span>Cash Change Returned:</span>
+                <span className="font-mono">{formatINR(bill.changeAmount)}</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -307,12 +272,24 @@ export default function PosBillSuccessModal({
             {/* Print Thermal Receipt Action (Opens preview/print modal) */}
             <button
               type="button"
-              onClick={() => onViewReceipt(bill.id || bill.localReference, bill)}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full bg-lavender-100 hover:bg-lavender-200 text-plum-royal font-semibold text-xs border border-lavender-200 transition-colors shadow-xs"
+              onClick={() => onViewReceipt(bill.clientUuid || bill.billNumber, bill)}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full bg-lavender-100 hover:bg-lavender-200 text-plum-royal font-semibold text-xs border border-lavender-200 transition-colors shadow-xs cursor-pointer"
             >
               <Printer className="w-4 h-4 text-gold" />
-              <span>Print Preview</span>
+              <span>Preview / Print</span>
             </button>
+
+            {onThermalPrint && (
+              <button
+                type="button"
+                onClick={() => onThermalPrint(bill)}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-full bg-lavender-100 hover:bg-lavender-200 text-plum-royal font-semibold text-xs border border-lavender-200 transition-colors shadow-xs cursor-pointer"
+                title="Send directly to configured USB/Serial thermal printer"
+              >
+                <Printer className="w-3.5 h-3.5 text-plum-royal" />
+                <span>ESC/POS Print</span>
+              </button>
+            )}
           </div>
 
           {/* Explicit Start New Order Button */}

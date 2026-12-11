@@ -11,8 +11,9 @@ import { generateUuid } from '../utils/submissionLifecycle.js';
  *       and runs .upgrade(tx) to deduplicate/normalize dirty v1 rows and backfill integer-paise totals.
  * - v3: Converts clientUuid, localReference, and billNumber to unique (&) indexes after v2 cleanup.
  * - v4: Adds localStaff store for standalone local PIN authentication & role permissions, and normalizes catalog/customer paise fields.
+ * - v5: Adds Phase 6C-6E local-authoritative billing indexes, billEvents audit store, cloudBackupQueue, paymentStatus, refundHistory, and historical settingsSnapshot backfill.
  */
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 export const db = new Dexie('StationStoriesPosDb');
 
 // Version 1 Schema Definition (Preserved for clean Dexie upgrade path)
@@ -74,6 +75,63 @@ export function paiseToRupees(paise) {
   return Math.round(Number(paise)) / 100;
 }
 
+export const CASHIER_MAX_DISCOUNT_PERCENT = 10;
+
+export function validateDiscountInput({
+  subtotalPaise = 0,
+  discountType = 'NONE',
+  discountValue = 0,
+  actorRole = 'MANAGER',
+} = {}) {
+  const safeSubtotal = Math.max(0, Math.trunc(Number(subtotalPaise || 0)));
+  const normalizedType = discountType === 'FIXED' || discountType === 'PERCENT' ? discountType : 'NONE';
+
+  if (normalizedType === 'NONE' || discountValue === '' || discountValue === null || discountValue === undefined) {
+    return { discountType: 'NONE', discountValue: 0, discountPaise: 0 };
+  }
+
+  const rawNum = Number(discountValue);
+  if (!Number.isFinite(rawNum) || rawNum < 0) {
+    throw new Error('Discount cannot be negative or invalid.');
+  }
+
+  let discountPaise = 0;
+  if (normalizedType === 'FIXED') {
+    discountPaise = toPaise(rawNum);
+    if (discountPaise > safeSubtotal) {
+      throw new Error('Fixed discount cannot exceed the order subtotal.');
+    }
+  } else if (normalizedType === 'PERCENT') {
+    if (rawNum > 100) {
+      throw new Error('Percentage discount cannot exceed 100%.');
+    }
+    const bps = Math.round(rawNum * 100);
+    discountPaise = Math.round((safeSubtotal * bps) / 10000);
+    if (discountPaise > safeSubtotal) {
+      discountPaise = safeSubtotal;
+    }
+  }
+
+  if (discountPaise > 0) {
+    if (actorRole === 'CASHIER') {
+      const maxCashierPaise = Math.floor((safeSubtotal * CASHIER_MAX_DISCOUNT_PERCENT) / 100);
+      if (discountPaise > maxCashierPaise) {
+        throw new Error(
+          `Permission denied: Cashiers are limited to ${CASHIER_MAX_DISCOUNT_PERCENT}% max discount (₹${paiseToRupees(maxCashierPaise).toFixed(2)}).`
+        );
+      }
+    } else if (actorRole !== 'MANAGER') {
+      throw new Error('Permission denied: Valid POS Manager or Cashier role required for discounts.');
+    }
+  }
+
+  return {
+    discountType: discountPaise > 0 ? normalizedType : 'NONE',
+    discountValue: discountPaise > 0 ? rawNum : 0,
+    discountPaise,
+  };
+}
+
 /**
  * Computes item line totals and order totals strictly in integer paise,
  * deriving all rupee values through paiseToRupees().
@@ -83,6 +141,8 @@ export function calculateOrderTotals(items = [], options = {}) {
     discountPaise = 0,
     gstEnabled = false,
     taxRatePercent = 0,
+    cgstRate: explicitCgstRate,
+    sgstRate: explicitSgstRate,
   } = options || {};
 
   const normalizedItems = (Array.isArray(items) ? items : []).map((item) => {
@@ -95,6 +155,8 @@ export function calculateOrderTotals(items = [], options = {}) {
 
     return {
       menuItemId: item.menuItemId ?? item.id,
+      categoryId: item.categoryId ?? null,
+      categoryName: item.categoryName ?? null,
       name: item.name || 'Item',
       unitPricePaise,
       unitPrice: paiseToRupees(unitPricePaise),
@@ -109,13 +171,33 @@ export function calculateOrderTotals(items = [], options = {}) {
   const safeDiscountPaise = Math.max(0, Math.min(subtotalPaise, Math.trunc(Number(discountPaise || 0))));
   const taxablePaise = subtotalPaise - safeDiscountPaise;
 
-  const effectiveTaxRate = gstEnabled && Number(taxRatePercent) > 0
-    ? Math.max(0, Number(taxRatePercent))
-    : 0;
-  const taxRateBps = Math.round(effectiveTaxRate * 100);
-  const taxPaise = effectiveTaxRate > 0
-    ? Math.round((taxablePaise * taxRateBps) / 10000)
-    : 0;
+  let cgstRate = 0;
+  let sgstRate = 0;
+  let effectiveTaxRate = 0;
+  let cgstPaise = 0;
+  let sgstPaise = 0;
+  let taxPaise = 0;
+
+  if (gstEnabled) {
+    if (explicitCgstRate !== undefined || explicitSgstRate !== undefined) {
+      cgstRate = Math.max(0, Number(explicitCgstRate || 0));
+      sgstRate = Math.max(0, Number(explicitSgstRate || 0));
+      effectiveTaxRate = Math.round((cgstRate + sgstRate) * 100) / 100;
+      if (effectiveTaxRate > 0) {
+        cgstPaise = Math.round((taxablePaise * Math.round(cgstRate * 100)) / 10000);
+        sgstPaise = Math.round((taxablePaise * Math.round(sgstRate * 100)) / 10000);
+        taxPaise = cgstPaise + sgstPaise;
+      }
+    } else if (Number(taxRatePercent) > 0) {
+      effectiveTaxRate = Math.max(0, Number(taxRatePercent));
+      cgstRate = Math.round((effectiveTaxRate / 2) * 100) / 100;
+      sgstRate = Math.round((effectiveTaxRate - cgstRate) * 100) / 100;
+      const taxRateBps = Math.round(effectiveTaxRate * 100);
+      taxPaise = Math.round((taxablePaise * taxRateBps) / 10000);
+      cgstPaise = Math.floor(taxPaise / 2);
+      sgstPaise = taxPaise - cgstPaise;
+    }
+  }
 
   const grandTotalPaise = taxablePaise + taxPaise;
   const totalItemUnits = normalizedItems.reduce((sum, it) => sum + it.quantity, 0);
@@ -125,11 +207,18 @@ export function calculateOrderTotals(items = [], options = {}) {
     totalItemUnits,
     subtotalPaise,
     discountPaise: safeDiscountPaise,
+    taxablePaise,
+    cgstRate,
+    sgstRate,
+    cgstPaise,
+    sgstPaise,
     taxPaise,
     grandTotalPaise,
     taxRate: effectiveTaxRate,
     subtotal: paiseToRupees(subtotalPaise),
     discountAmount: paiseToRupees(safeDiscountPaise),
+    cgstAmount: paiseToRupees(cgstPaise),
+    sgstAmount: paiseToRupees(sgstPaise),
     totalTax: paiseToRupees(taxPaise),
     grandTotal: paiseToRupees(grandTotalPaise),
   };
@@ -534,6 +623,141 @@ db.version(4).stores({
   }
 });
 
+// Version 5: Local-authoritative billing indexes, payment statuses, snapshots, billEvents audit trail & cloudBackupQueue
+db.version(5).stores({
+  categories: 'id, name, displayOrder, active',
+  menuItems: 'id, categoryId, name, price, veg, available',
+  customers: 'id, phone, name, loyaltyPoints',
+  localBills: '++id, &clientUuid, &localReference, &billNumber, status, paymentStatus, paymentMethod, cashierId, customerPhone, billDateIst, billMonthIst, billYearIst, createdAt',
+  localBillItems: '++id, localBillId, clientUuid, menuItemId, categoryId, name, unitPrice, quantity, subtotal',
+  billEvents: '++id, billClientUuid, billNumber, eventType, actorStaffId, businessDateIst, createdAt',
+  cloudBackupQueue: '++id, &backupUuid, status, createdAt, updatedAt',
+  syncQueue: '++id, clientUuid, entityType, action, status, retryCount, nextRetryAt, createdAt',
+  operationRecords: 'operationKey, cashierId, status, clientUuid, createdAt',
+  deviceRegistration: 'deviceId, deviceName, registeredAt, isRevoked',
+  offlineAuthorization: 'cashierId, deviceId, expiresAt',
+  appSettings: 'key, updatedAt',
+  backupMetadata: '++id, filename, checksum, createdAt',
+  syncMetadata: 'key, lastSyncAt',
+  billSequences: 'dateIst, lastSeq, updatedAt',
+  archivedBills: '++id, &clientUuid, &billNumber, &localReference, status, paymentStatus, paymentMethod, cashierId, customerPhone, billDateIst, billMonthIst, billYearIst, createdAt, archivedAt',
+  archivedBillItems: '++id, archivedBillId, clientUuid, menuItemId, categoryId',
+  draftOrder: 'key, updatedAt',
+  localStaff: '++id, &username, role, active, createdAt',
+}).upgrade(async (tx) => {
+  const [bills, archived, items, archivedItems, menuItems, settingsRec] = await Promise.all([
+    tx.table('localBills').toArray(),
+    tx.table('archivedBills').toArray(),
+    tx.table('localBillItems').toArray(),
+    tx.table('archivedBillItems').toArray(),
+    tx.table('menuItems').toArray(),
+    tx.table('appSettings').get('restaurant_settings'),
+  ]);
+
+  const fallbackSettingsSnapshot = settingsRec?.value
+    ? { ...DEFAULT_LOCAL_SETTINGS, ...settingsRec.value }
+    : { ...DEFAULT_LOCAL_SETTINGS };
+
+  const menuById = new Map(menuItems.map((m) => [Number(m.id), m]));
+
+  const upgradeBill = (bill) => {
+    const refundedTotalPaise = Number.isInteger(bill.refundedTotalPaise)
+      ? Math.max(0, bill.refundedTotalPaise)
+      : 0;
+    const taxPaise = Number.isInteger(bill.taxPaise) ? Math.max(0, bill.taxPaise) : 0;
+    const taxRate = Number.isFinite(Number(bill.taxRate)) ? Math.max(0, Number(bill.taxRate)) : 0;
+    const cgstRate = Number.isFinite(Number(bill.cgstRate))
+      ? Number(bill.cgstRate)
+      : Math.round((taxRate / 2) * 100) / 100;
+    const sgstRate = Number.isFinite(Number(bill.sgstRate))
+      ? Number(bill.sgstRate)
+      : Math.round((taxRate - cgstRate) * 100) / 100;
+    const cgstPaise = Number.isInteger(bill.cgstPaise) ? bill.cgstPaise : Math.floor(taxPaise / 2);
+    const sgstPaise = Number.isInteger(bill.sgstPaise) ? bill.sgstPaise : (taxPaise - cgstPaise);
+
+    const status = bill.status || 'PAID';
+    const paymentStatus = bill.paymentStatus || (
+      status === 'CANCELLED'
+        ? 'CANCELLED'
+        : status === 'REFUNDED'
+        ? 'REFUNDED'
+        : status === 'PARTIALLY_REFUNDED'
+        ? 'PARTIALLY_REFUNDED'
+        : status === 'PENDING_VERIFICATION'
+        ? 'PENDING_VERIFICATION'
+        : 'PAID'
+    );
+
+    const { billDateIst, billMonthIst, billYearIst } = bill.billDateIst
+      ? {
+          billDateIst: bill.billDateIst,
+          billMonthIst: bill.billMonthIst || bill.billDateIst.slice(0, 7),
+          billYearIst: bill.billYearIst || bill.billDateIst.slice(0, 4),
+        }
+      : getIstPeriodKeys(bill.createdAt || Date.now());
+
+    return {
+      ...bill,
+      status,
+      paymentStatus,
+      billDateIst,
+      billMonthIst,
+      billYearIst,
+      cgstRate,
+      sgstRate,
+      cgstPaise,
+      sgstPaise,
+      cgstAmount: paiseToRupees(cgstPaise),
+      sgstAmount: paiseToRupees(sgstPaise),
+      discountType: bill.discountType || (bill.discountPaise > 0 ? 'FIXED' : 'NONE'),
+      refundedTotalPaise,
+      refundedTotal: paiseToRupees(refundedTotalPaise),
+      paymentReference: bill.paymentReference ?? null,
+      refundHistory: Array.isArray(bill.refundHistory) ? bill.refundHistory : [],
+      settingsSnapshot: bill.settingsSnapshot || {
+        restaurantName: fallbackSettingsSnapshot.restaurantName || '',
+        tagline: fallbackSettingsSnapshot.tagline || '',
+        address: fallbackSettingsSnapshot.address || '',
+        phone: fallbackSettingsSnapshot.phone || '',
+        gstEnabled: Boolean(taxRate > 0 || fallbackSettingsSnapshot.gstEnabled),
+        gstin: fallbackSettingsSnapshot.gstin || '',
+        cgstRate,
+        sgstRate,
+        footerText: fallbackSettingsSnapshot.footerText || '',
+      },
+    };
+  };
+
+  for (const b of bills) {
+    await tx.table('localBills').put(upgradeBill(b));
+  }
+  for (const ab of archived) {
+    await tx.table('archivedBills').put(upgradeBill(ab));
+  }
+
+  for (const it of items) {
+    const m = menuById.get(Number(it.menuItemId));
+    if (it.categoryId === undefined || !it.categoryName) {
+      await tx.table('localBillItems').put({
+        ...it,
+        categoryId: it.categoryId ?? m?.categoryId ?? null,
+        categoryName: it.categoryName ?? m?.categoryName ?? 'Uncategorized',
+      });
+    }
+  }
+
+  for (const ait of archivedItems) {
+    const m = menuById.get(Number(ait.menuItemId));
+    if (ait.categoryId === undefined || !ait.categoryName) {
+      await tx.table('archivedBillItems').put({
+        ...ait,
+        categoryId: ait.categoryId ?? m?.categoryId ?? null,
+        categoryName: ait.categoryName ?? m?.categoryName ?? 'Uncategorized',
+      });
+    }
+  }
+});
+
 // =============================================================================
 // STORAGE PERSISTENCE & LOCAL SETTINGS
 // =============================================================================
@@ -587,9 +811,7 @@ export async function getLocalRestaurantSettings() {
 }
 
 export async function saveLocalRestaurantSettings(settings = {}, options = {}) {
-  if (options?.actorRole && options.actorRole !== 'MANAGER') {
-    throw new Error('Permission denied: Only a POS Manager can modify restaurant settings.');
-  }
+  await assertManagerPermission(options, 'modify restaurant settings');
 
   const existing = await getLocalRestaurantSettings();
   const nextGstEnabled = Boolean(
@@ -874,17 +1096,44 @@ export async function generateProvisionalReference() {
   return billNumber;
 }
 
+export function sanitizePaymentReference(rawRef, paymentMethod = 'CASH') {
+  if (rawRef === undefined || rawRef === null) return null;
+  const trimmed = String(rawRef).trim().slice(0, 64);
+  if (!trimmed) return null;
+  if (paymentMethod === 'CARD') {
+    const digitsOnly = trimmed.replace(/\D/g, '');
+    if (digitsOnly.length >= 13 && digitsOnly.length <= 19) {
+      throw new Error('Never enter full card numbers. Record only the terminal approval code / last 4 digits.');
+    }
+  }
+  return trimmed;
+}
+
 /**
- * Persists a locally created bill atomically in IndexedDB with:
- * - Integer paise as single source of truth (no undefined/NaN totals)
- * - Crypto UUID idempotency + DB-level uniqueness
- * - Atomic monotonic IST TSS-YYYYMMDD-XXXX bill number
- * - Local GST rate read from appSettings (disabled by default)
- * - Automatic active_draft cleanup
- *
- * NOTE / KNOWN ISSUE (Phase 6A -> Phase 6C):
- * Uses TSS-YYYYMMDD-XXXX format which matches backend online bill numbers.
- * Phase 6C will resolve overlap by retiring the online bill path.
+ * Formats an IST timestamp string for human-readable audit & receipt displays.
+ */
+export function formatIstDateTime(input = Date.now()) {
+  const d = new Date(Number.isFinite(Number(input)) ? Number(input) : input);
+  const safe = isNaN(d.getTime()) ? new Date() : d;
+  return {
+    dateIst: formatIstDate(safe),
+    timeIst: safe.toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+    }),
+  };
+}
+
+/**
+ * Persists a local-authoritative POS bill atomically in IndexedDB (Phase 6C):
+ * - Integer paise single source of truth (subtotal, discount, cgst/sgst, totalTax, grandTotal)
+ * - Role-validated discount policy & historical item + settings snapshots
+ * - Atomic monotonic IST TSS-YYYYMMDD-XXXX bill number + crypto UUID idempotency
+ * - Explicit payment status differentiation: PAID vs PENDING_VERIFICATION for UPI/CARD
+ * - Immutable billEvents audit log & atomic active_draft cleanup
  */
 export async function createLocalBill(billPayload) {
   if (!billPayload || !Array.isArray(billPayload.items) || billPayload.items.length === 0) {
@@ -899,6 +1148,16 @@ export async function createLocalBill(billPayload) {
     ? billPayload.clientUuid.trim()
     : generateUuid();
 
+  const paymentMethod = ['CASH', 'UPI', 'CARD'].includes(billPayload.paymentMethod)
+    ? billPayload.paymentMethod
+    : (billPayload.paymentMethod || 'CASH');
+
+  if (!['CASH', 'UPI', 'CARD'].includes(paymentMethod)) {
+    throw new Error(`Unsupported payment method: ${paymentMethod}`);
+  }
+
+  const sanitizedRef = sanitizePaymentReference(billPayload.paymentReference, paymentMethod);
+
   return await db.transaction(
     'rw',
     [
@@ -906,6 +1165,10 @@ export async function createLocalBill(billPayload) {
       db.localBillItems,
       db.billSequences,
       db.archivedBills,
+      db.billEvents,
+      db.menuItems,
+      db.categories,
+      db.customers,
       db.syncQueue,
       db.operationRecords,
       db.draftOrder,
@@ -926,7 +1189,7 @@ export async function createLocalBill(billPayload) {
         };
       }
 
-      // 2. Load authoritative local settings for GST (default disabled = 0%)
+      // 2. Load authoritative local settings & capture immutable snapshot
       const settingsRec = await db.appSettings.get('restaurant_settings');
       const localSettings = settingsRec?.value
         ? { ...DEFAULT_LOCAL_SETTINGS, ...settingsRec.value }
@@ -936,23 +1199,77 @@ export async function createLocalBill(billPayload) {
         ? Boolean(billPayload.gstEnabled)
         : Boolean(localSettings.gstEnabled);
 
-      const configuredTaxRate = Number(localSettings.cgstRate || 0) + Number(localSettings.sgstRate || 0);
+      const cgstRate = gstEnabled
+        ? Number(billPayload.cgstRate !== undefined ? billPayload.cgstRate : (localSettings.cgstRate || 0))
+        : 0;
+      const sgstRate = gstEnabled
+        ? Number(billPayload.sgstRate !== undefined ? billPayload.sgstRate : (localSettings.sgstRate || 0))
+        : 0;
+      const configuredTaxRate = Number(cgstRate) + Number(sgstRate);
       const taxRatePercent = billPayload.taxRate !== undefined && billPayload.taxRate !== null
         ? Number(billPayload.taxRate)
         : configuredTaxRate;
 
-      const discountPaise = Number.isInteger(billPayload.discountPaise)
-        ? billPayload.discountPaise
-        : toPaise(billPayload.discountAmount || 0);
+      // Enrich item category snapshots from IndexedDB catalog if not already attached
+      const [allMenu, allCats] = await Promise.all([db.menuItems.toArray(), db.categories.toArray()]);
+      const menuById = new Map(allMenu.map((m) => [Number(m.id), m]));
+      const catById = new Map(allCats.map((c) => [Number(c.id), c.name]));
+
+      const enrichedItems = billPayload.items.map((item) => {
+        const menuRec = menuById.get(Number(item.menuItemId ?? item.id));
+        const categoryId = item.categoryId ?? menuRec?.categoryId ?? null;
+        const categoryName = item.categoryName ?? menuRec?.categoryName ?? (categoryId ? catById.get(Number(categoryId)) : null) ?? 'Uncategorized';
+        return {
+          ...item,
+          categoryId,
+          categoryName,
+        };
+      });
+
+      const baseTotals = calculateOrderTotals(enrichedItems, { discountPaise: 0, gstEnabled: false });
+
+      // Validate discount in integer paise with role policy
+      let discountType = 'NONE';
+      let discountValue = 0;
+      let discountPaise = 0;
+
+      if (billPayload.discountType && billPayload.discountType !== 'NONE') {
+        const validated = validateDiscountInput({
+          subtotalPaise: baseTotals.subtotalPaise,
+          discountType: billPayload.discountType,
+          discountValue: billPayload.discountValue,
+          actorRole: billPayload.actorRole || 'MANAGER',
+        });
+        discountType = validated.discountType;
+        discountValue = validated.discountValue;
+        discountPaise = validated.discountPaise;
+      } else {
+        const rawDiscountPaise = Number.isInteger(billPayload.discountPaise)
+          ? billPayload.discountPaise
+          : toPaise(billPayload.discountAmount || 0);
+        if (rawDiscountPaise > 0) {
+          const validated = validateDiscountInput({
+            subtotalPaise: baseTotals.subtotalPaise,
+            discountType: 'FIXED',
+            discountValue: paiseToRupees(rawDiscountPaise),
+            actorRole: billPayload.actorRole || 'MANAGER',
+          });
+          discountType = 'FIXED';
+          discountValue = validated.discountValue;
+          discountPaise = validated.discountPaise;
+        }
+      }
 
       // 3. Calculate order financials strictly in integer paise
-      const totals = calculateOrderTotals(billPayload.items, {
+      const totals = calculateOrderTotals(enrichedItems, {
         discountPaise,
         gstEnabled,
         taxRatePercent,
+        cgstRate: billPayload.taxRate !== undefined ? undefined : cgstRate,
+        sgstRate: billPayload.taxRate !== undefined ? undefined : sgstRate,
       });
 
-      // 4. Cash tender & change in integer paise
+      // 4. Cash tender & electronic payment verification semantics
       const hasExplicitTendered =
         billPayload.cashTenderedPaise !== undefined ||
         (billPayload.cashTendered !== undefined && billPayload.cashTendered !== null && billPayload.cashTendered !== '');
@@ -965,7 +1282,6 @@ export async function createLocalBill(billPayload) {
         throw new Error('Invalid cash tendered amount.');
       }
 
-      const paymentMethod = billPayload.paymentMethod || 'CASH';
       if (paymentMethod === 'CASH' && rawTenderedPaise < totals.grandTotalPaise) {
         throw new Error('Cash tendered cannot be less than grand total.');
       }
@@ -973,6 +1289,15 @@ export async function createLocalBill(billPayload) {
       const changePaise = paymentMethod === 'CASH'
         ? Math.max(0, rawTenderedPaise - totals.grandTotalPaise)
         : 0;
+
+      // CRITICAL 6C.3: Never mark offline/unverified UPI/CARD as PAID unless explicitly verified with reference
+      let billStatus = 'PAID';
+      let paymentStatus = 'PAID';
+      if (paymentMethod === 'UPI' || paymentMethod === 'CARD') {
+        const isExplicitlyVerified = billPayload.paymentVerified === true && Boolean(sanitizedRef);
+        billStatus = isExplicitlyVerified ? 'PAID' : 'PENDING_VERIFICATION';
+        paymentStatus = billStatus;
+      }
 
       // 5. Allocate atomic monotonic IST bill number
       const { billNumber, billDateIst, billMonthIst, billYearIst } =
@@ -982,37 +1307,66 @@ export async function createLocalBill(billPayload) {
         ? billPayload.localReference.trim()
         : billNumber;
 
+      const settingsSnapshot = {
+        restaurantName: localSettings.restaurantName || '',
+        tagline: localSettings.tagline || '',
+        address: localSettings.address || '',
+        phone: localSettings.phone || '',
+        gstEnabled,
+        gstin: gstEnabled ? (localSettings.gstin || '') : '',
+        cgstRate: totals.cgstRate,
+        sgstRate: totals.sgstRate,
+        footerText: localSettings.footerText || '',
+      };
+
+      const cleanCustomerPhone = billPayload.customerPhone ? normalizeIndianPhone(billPayload.customerPhone) : null;
+
       const billRecord = {
         clientUuid,
         localReference,
         billNumber,
         serverBillId: null,
         serverBillNumber: null,
-        status: 'PAID',
-        syncStatus: 'PENDING',
+        status: billStatus,
+        paymentStatus,
+        syncStatus: 'LOCAL_ONLY',
         cashierId: billPayload.cashierId ?? null,
         cashierName: billPayload.cashierName || 'Counter Staff',
-        deviceId: billPayload.deviceId ?? null,
+        deviceId: billPayload.deviceId || 'LOCAL-COUNTER-1',
         orderType: billPayload.orderType === 'TAKEAWAY' ? 'TAKEAWAY' : 'DINE_IN',
         cabinTableRef: billPayload.cabinTableRef || null,
         customerName: billPayload.customerName || 'Walk-in Customer',
-        customerPhone: billPayload.customerPhone || null,
+        customerPhone: cleanCustomerPhone || null,
         paymentMethod,
+        paymentReference: sanitizedRef,
         subtotalPaise: totals.subtotalPaise,
+        discountType,
+        discountValue,
         discountPaise: totals.discountPaise,
+        cgstRate: totals.cgstRate,
+        sgstRate: totals.sgstRate,
+        cgstPaise: totals.cgstPaise,
+        sgstPaise: totals.sgstPaise,
         taxPaise: totals.taxPaise,
         grandTotalPaise: totals.grandTotalPaise,
-        cashTenderedPaise: rawTenderedPaise,
+        refundedTotalPaise: 0,
+        cashTenderedPaise: paymentMethod === 'CASH' ? rawTenderedPaise : totals.grandTotalPaise,
         changePaise,
         taxRate: totals.taxRate,
         subtotal: totals.subtotal,
         discountAmount: totals.discountAmount,
+        cgstAmount: totals.cgstAmount,
+        sgstAmount: totals.sgstAmount,
         totalTax: totals.totalTax,
         grandTotal: totals.grandTotal,
-        cashTendered: paiseToRupees(rawTenderedPaise),
+        refundedTotal: 0,
+        cashTendered: paiseToRupees(paymentMethod === 'CASH' ? rawTenderedPaise : totals.grandTotalPaise),
         changeAmount: paiseToRupees(changePaise),
+        refundHistory: [],
+        settingsSnapshot,
         notes: billPayload.notes || null,
         isOfflineCreated: true,
+        isLocalAuthoritative: true,
         billDateIst,
         billMonthIst,
         billYearIst,
@@ -1027,6 +1381,8 @@ export async function createLocalBill(billPayload) {
         localBillId,
         clientUuid,
         menuItemId: item.menuItemId,
+        categoryId: item.categoryId,
+        categoryName: item.categoryName,
         name: item.name,
         unitPricePaise: item.unitPricePaise,
         unitPrice: item.unitPrice,
@@ -1038,19 +1394,34 @@ export async function createLocalBill(billPayload) {
 
       await db.localBillItems.bulkAdd(itemsToSave);
 
-      // Retain syncQueue & operationRecords entries for legacy compatibility until Phase 6B cleanup
-      await db.syncQueue.add({
-        clientUuid,
-        localBillReference: localReference,
-        deviceId: billPayload.deviceId ?? null,
-        entityType: 'BILL',
-        action: 'CREATE',
-        status: 'PENDING',
-        retryCount: 0,
-        nextRetryAt: now,
-        error: null,
+      // Update local customer loyalty metrics atomically if customer exists & bill is PAID
+      if (paymentStatus === 'PAID' && cleanCustomerPhone && cleanCustomerPhone.length === 10) {
+        const cust = await db.customers.where('phone').equals(cleanCustomerPhone).first();
+        if (cust) {
+          const nextSpentPaise = (Number.isInteger(cust.totalSpentPaise) ? cust.totalSpentPaise : toPaise(cust.totalSpent ?? 0)) + totals.grandTotalPaise;
+          await db.customers.update(cust.id, {
+            visitCount: (cust.visitCount || 0) + 1,
+            totalSpentPaise: nextSpentPaise,
+            totalSpent: paiseToRupees(nextSpentPaise),
+            updatedAt: now,
+          });
+        }
+      }
+
+      // Record immutable audit event
+      await db.billEvents.add({
+        billClientUuid: clientUuid,
+        billNumber,
+        eventType: 'CREATED',
+        statusAfter: billStatus,
+        paymentMethod,
+        paymentReference: sanitizedRef,
+        amountPaise: totals.grandTotalPaise,
+        actorStaffId: billPayload.cashierId ?? null,
+        actorName: billPayload.cashierName || 'Counter Staff',
+        reason: billPayload.orderNotes || null,
+        businessDateIst: billDateIst,
         createdAt: now,
-        updatedAt: now,
       });
 
       await db.operationRecords.put({
@@ -1072,6 +1443,387 @@ export async function createLocalBill(billPayload) {
       };
     }
   );
+}
+
+// ---- Phase 6C: Bill History, Verification, Cancellation, Refund & Receipt Snapshot ----
+
+export async function queryLocalBills(filters = {}) {
+  const {
+    search = '',
+    dateIst = '',
+    startDateIst = '',
+    endDateIst = '',
+    cashierId = '',
+    paymentMethod = 'ALL',
+    status = 'ALL',
+    includeArchived = false,
+    limit = 200,
+  } = filters || {};
+
+  const activeRows = (await db.localBills.toArray()).map((b) => ({ ...b, isArchived: false }));
+  const archivedRows = includeArchived
+    ? (await db.archivedBills.toArray()).map((b) => ({ ...b, isArchived: true }))
+    : [];
+
+  let combined = [...activeRows, ...archivedRows];
+  const q = String(search || '').trim().toLowerCase();
+
+  combined = combined.filter((bill) => {
+    if (dateIst && bill.billDateIst !== dateIst) return false;
+    if (startDateIst && bill.billDateIst < startDateIst) return false;
+    if (endDateIst && bill.billDateIst > endDateIst) return false;
+    if (cashierId !== '' && cashierId !== 'ALL' && Number(bill.cashierId) !== Number(cashierId)) return false;
+    if (paymentMethod && paymentMethod !== 'ALL' && bill.paymentMethod !== paymentMethod) return false;
+    if (status && status !== 'ALL' && (bill.status || bill.paymentStatus) !== status) return false;
+
+    if (q) {
+      const hay = `${bill.billNumber || ''} ${bill.localReference || ''} ${bill.customerName || ''} ${bill.customerPhone || ''} ${bill.cashierName || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  combined.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+  if (limit && limit > 0) {
+    combined = combined.slice(0, limit);
+  }
+
+  // Attach items cleanly
+  const allActiveItems = await db.localBillItems.toArray();
+  const itemsByUuid = new Map();
+  for (const it of allActiveItems) {
+    if (!itemsByUuid.has(it.clientUuid)) itemsByUuid.set(it.clientUuid, []);
+    itemsByUuid.get(it.clientUuid).push(it);
+  }
+  if (includeArchived && archivedRows.length > 0) {
+    const allArchItems = await db.archivedBillItems.toArray();
+    for (const ait of allArchItems) {
+      if (!itemsByUuid.has(ait.clientUuid)) itemsByUuid.set(ait.clientUuid, []);
+      itemsByUuid.get(ait.clientUuid).push(ait);
+    }
+  }
+
+  return combined.map((bill) => ({
+    ...bill,
+    items: itemsByUuid.get(bill.clientUuid) || [],
+  }));
+}
+
+export async function getLocalBillDetails(clientUuidOrNumber) {
+  if (!clientUuidOrNumber) return null;
+  let bill = await db.localBills.where('clientUuid').equals(clientUuidOrNumber).first();
+  let isArchived = false;
+
+  if (!bill) {
+    bill = await db.localBills.where('billNumber').equals(clientUuidOrNumber).first();
+  }
+  if (!bill) {
+    bill = await db.archivedBills.where('clientUuid').equals(clientUuidOrNumber).first();
+    if (bill) isArchived = true;
+  }
+  if (!bill) {
+    bill = await db.archivedBills.where('billNumber').equals(clientUuidOrNumber).first();
+    if (bill) isArchived = true;
+  }
+  if (!bill) return null;
+
+  const items = isArchived
+    ? await db.archivedBillItems.where('clientUuid').equals(bill.clientUuid).toArray()
+    : await db.localBillItems.where('clientUuid').equals(bill.clientUuid).toArray();
+
+  const events = await db.billEvents.where('billClientUuid').equals(bill.clientUuid).toArray();
+  events.sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+
+  return {
+    ...bill,
+    isArchived,
+    items,
+    events,
+  };
+}
+
+/**
+ * Transitions a PENDING_VERIFICATION UPI/CARD bill to PAID once manually verified with a reference.
+ */
+export async function verifyPendingLocalBillPayment({
+  clientUuid,
+  paymentReference,
+  actorId,
+  actorName,
+  actorRole,
+} = {}) {
+  const cleanRef = sanitizePaymentReference(paymentReference, 'CARD');
+  if (!cleanRef) {
+    throw new Error('A transaction reference / approval code is required to mark payment verified.');
+  }
+
+  if (actorRole !== 'MANAGER' && actorRole !== 'CASHIER') {
+    throw new Error('Permission denied: Valid POS staff session is required.');
+  }
+  const actor = actorId ? await db.localStaff.get(Number(actorId)) : null;
+  if (!actor || !actor.active) {
+    throw new Error('Permission denied: Authenticated active staff account required.');
+  }
+
+  const now = Date.now();
+  const { billDateIst } = getIstPeriodKeys(now);
+
+  return await db.transaction('rw', [db.localBills, db.customers, db.billEvents], async () => {
+    const bill = await db.localBills.where('clientUuid').equals(clientUuid).first();
+    if (!bill) {
+      throw new Error('Bill not found in active local store.');
+    }
+    if (bill.status !== 'PENDING_VERIFICATION' && bill.paymentStatus !== 'PENDING_VERIFICATION') {
+      throw new Error(`Bill #${bill.billNumber} cannot be verified from status '${bill.status}'.`);
+    }
+
+    const updated = {
+      ...bill,
+      status: 'PAID',
+      paymentStatus: 'PAID',
+      paymentReference: cleanRef,
+      verifiedAt: now,
+      verifiedByStaffId: actor.id,
+      verifiedByName: actorName || actor.fullName || actor.username,
+    };
+
+    await db.localBills.put(updated);
+
+    if (bill.customerPhone && String(bill.customerPhone).length === 10) {
+      const cust = await db.customers.where('phone').equals(bill.customerPhone).first();
+      if (cust) {
+        const nextSpentPaise = (Number.isInteger(cust.totalSpentPaise) ? cust.totalSpentPaise : toPaise(cust.totalSpent ?? 0)) + bill.grandTotalPaise;
+        await db.customers.update(cust.id, {
+          visitCount: (cust.visitCount || 0) + 1,
+          totalSpentPaise: nextSpentPaise,
+          totalSpent: paiseToRupees(nextSpentPaise),
+          updatedAt: now,
+        });
+      }
+    }
+
+    await db.billEvents.add({
+      billClientUuid: bill.clientUuid,
+      billNumber: bill.billNumber,
+      eventType: 'PAYMENT_VERIFIED',
+      statusAfter: 'PAID',
+      paymentMethod: bill.paymentMethod,
+      paymentReference: cleanRef,
+      amountPaise: bill.grandTotalPaise,
+      actorStaffId: actor.id,
+      actorName: actorName || actor.fullName || actor.username,
+      reason: 'Manual counter verification confirmed with transaction reference',
+      businessDateIst: billDateIst,
+      createdAt: now,
+    });
+
+    return updated;
+  });
+}
+
+/**
+ * Cancels an unpaid / pending-verification bill before settlement (never deletes record).
+ * Paid bills must use refundLocalBill() instead.
+ */
+export async function cancelLocalBill({ clientUuid, reason, actorId, actorRole } = {}) {
+  const actor = await assertManagerPermission({ actorId, actorRole }, 'cancel a bill');
+  const cleanReason = String(reason || '').trim();
+  if (!cleanReason) {
+    throw new Error('Cancellation reason is required.');
+  }
+
+  const now = Date.now();
+  const { billDateIst } = getIstPeriodKeys(now);
+
+  return await db.transaction('rw', [db.localBills, db.billEvents], async () => {
+    const bill = await db.localBills.where('clientUuid').equals(clientUuid).first();
+    if (!bill) {
+      throw new Error('Bill not found.');
+    }
+    if (bill.status === 'CANCELLED') {
+      throw new Error(`Bill #${bill.billNumber} is already cancelled.`);
+    }
+    if (bill.status === 'PAID' || bill.status === 'PARTIALLY_REFUNDED' || bill.status === 'REFUNDED') {
+      throw new Error('Paid bills cannot be cancelled directly. Issue a refund instead so financial records remain accurate.');
+    }
+
+    const updated = {
+      ...bill,
+      status: 'CANCELLED',
+      paymentStatus: 'CANCELLED',
+      cancelledAt: now,
+      cancelledDateIst: billDateIst,
+      cancelReason: cleanReason,
+      cancelledByStaffId: actor.id,
+      cancelledByName: actor.fullName || actor.username,
+    };
+
+    await db.localBills.put(updated);
+
+    await db.billEvents.add({
+      billClientUuid: bill.clientUuid,
+      billNumber: bill.billNumber,
+      eventType: 'CANCELLED',
+      statusAfter: 'CANCELLED',
+      paymentMethod: bill.paymentMethod,
+      amountPaise: bill.grandTotalPaise,
+      actorStaffId: actor.id,
+      actorName: actor.fullName || actor.username,
+      reason: cleanReason,
+      businessDateIst: billDateIst,
+      createdAt: now,
+    });
+
+    return updated;
+  });
+}
+
+/**
+ * Issues a full or partial refund for a PAID / PARTIALLY_REFUNDED bill.
+ * Preserves original totals and items; prevents duplicate/over-refunds atomically.
+ */
+export async function refundLocalBill({
+  clientUuid,
+  refundAmountPaise,
+  refundMode = 'CASH_DRAWER',
+  reason,
+  actorId,
+  actorRole,
+} = {}) {
+  const actor = await assertManagerPermission({ actorId, actorRole }, 'issue a bill refund');
+  const cleanReason = String(reason || '').trim();
+  if (!cleanReason) {
+    throw new Error('Refund reason is required.');
+  }
+
+  const now = Date.now();
+  const { billDateIst } = getIstPeriodKeys(now);
+
+  return await db.transaction('rw', [db.localBills, db.billEvents], async () => {
+    const bill = await db.localBills.where('clientUuid').equals(clientUuid).first();
+    if (!bill) {
+      throw new Error('Bill not found.');
+    }
+    if (bill.status !== 'PAID' && bill.status !== 'PARTIALLY_REFUNDED') {
+      throw new Error(`Cannot refund bill with status '${bill.status}'. Only PAID or PARTIALLY_REFUNDED bills can be refunded.`);
+    }
+
+    const alreadyRefundedPaise = Number.isInteger(bill.refundedTotalPaise) ? bill.refundedTotalPaise : 0;
+    const remainingPaise = Math.max(0, bill.grandTotalPaise - alreadyRefundedPaise);
+    if (remainingPaise <= 0) {
+      throw new Error(`Bill #${bill.billNumber} has already been fully refunded.`);
+    }
+
+    const targetRefundPaise = refundAmountPaise !== undefined && refundAmountPaise !== null
+      ? Math.trunc(Number(refundAmountPaise))
+      : remainingPaise;
+
+    if (!Number.isFinite(targetRefundPaise) || targetRefundPaise <= 0) {
+      throw new Error('Refund amount must be greater than ₹0.00.');
+    }
+    if (targetRefundPaise > remainingPaise) {
+      throw new Error(
+        `Refund amount (₹${paiseToRupees(targetRefundPaise).toFixed(2)}) exceeds remaining refundable balance (₹${paiseToRupees(remainingPaise).toFixed(2)}).`
+      );
+    }
+
+    const nextRefundedTotalPaise = alreadyRefundedPaise + targetRefundPaise;
+    const isFullRefund = nextRefundedTotalPaise >= bill.grandTotalPaise;
+    const nextStatus = isFullRefund ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
+
+    const refundEntry = {
+      id: generateUuid(),
+      amountPaise: targetRefundPaise,
+      amount: paiseToRupees(targetRefundPaise),
+      mode: refundMode || 'CASH_DRAWER',
+      reason: cleanReason,
+      refundedAt: now,
+      refundedDateIst: billDateIst,
+      actorStaffId: actor.id,
+      actorName: actor.fullName || actor.username,
+      manualNote: 'Manual counter refund logged; cash/bank reversal is not automated.',
+    };
+
+    const updated = {
+      ...bill,
+      status: nextStatus,
+      paymentStatus: nextStatus,
+      refundedTotalPaise: nextRefundedTotalPaise,
+      refundedTotal: paiseToRupees(nextRefundedTotalPaise),
+      refundHistory: [...(Array.isArray(bill.refundHistory) ? bill.refundHistory : []), refundEntry],
+      lastRefundAt: now,
+      lastRefundDateIst: billDateIst,
+    };
+
+    await db.localBills.put(updated);
+
+    await db.billEvents.add({
+      billClientUuid: bill.clientUuid,
+      billNumber: bill.billNumber,
+      eventType: isFullRefund ? 'REFUNDED' : 'PARTIAL_REFUNDED',
+      statusAfter: nextStatus,
+      paymentMethod: refundMode || 'CASH_DRAWER',
+      amountPaise: targetRefundPaise,
+      actorStaffId: actor.id,
+      actorName: actor.fullName || actor.username,
+      reason: cleanReason,
+      businessDateIst: billDateIst,
+      createdAt: now,
+    });
+
+    return updated;
+  });
+}
+
+/**
+ * Rebuilds a clean receipt DTO strictly from the bill's saved snapshot and items.
+ * Never invents fake address, phone, or GSTIN.
+ */
+export function buildReceiptPayloadFromBill(bill, fallbackSettings = DEFAULT_LOCAL_SETTINGS) {
+  if (!bill) return null;
+  const snap = bill.settingsSnapshot || fallbackSettings || DEFAULT_LOCAL_SETTINGS;
+  const { dateIst, timeIst } = formatIstDateTime(bill.createdAt || Date.now());
+
+  return {
+    restaurantName: (snap.restaurantName || '').trim() || 'THE STATION STORIES',
+    tagline: (snap.tagline || '').trim(),
+    address: (snap.address || '').trim(),
+    phone: (snap.phone || '').trim(),
+    gstEnabled: Boolean(snap.gstEnabled || (bill.taxRate || 0) > 0 || (bill.taxPaise || 0) > 0),
+    gstin: (snap.gstEnabled || (bill.taxRate || 0) > 0) ? ((snap.gstin || '').trim()) : '',
+    billNumber: bill.billNumber || bill.localReference,
+    localReference: bill.localReference,
+    clientUuid: bill.clientUuid,
+    date: bill.billDateIst || bill.billDate || dateIst,
+    time: timeIst,
+    orderType: bill.orderType || 'DINE_IN',
+    cabinTableRef: bill.cabinTableRef || '',
+    customerName: bill.customerName || '',
+    customerPhone: bill.customerPhone || '',
+    cashierName: bill.cashierName || 'Counter Staff',
+    paymentMethod: bill.paymentMethod || 'CASH',
+    paymentStatus: bill.paymentStatus || bill.status || 'PAID',
+    paymentReference: bill.paymentReference || '',
+    items: (bill.items || []).map((i) => ({
+      name: i.name,
+      quantity: i.quantity,
+      unitPrice: Number.isInteger(i.unitPricePaise) ? paiseToRupees(i.unitPricePaise) : Number(i.unitPrice || 0),
+      subtotal: Number.isInteger(i.subtotalPaise) ? paiseToRupees(i.subtotalPaise) : Number(i.subtotal || 0),
+      notes: i.notes || '',
+    })),
+    subtotal: Number.isInteger(bill.subtotalPaise) ? paiseToRupees(bill.subtotalPaise) : Number(bill.subtotal || 0),
+    discountAmount: Number.isInteger(bill.discountPaise) ? paiseToRupees(bill.discountPaise) : Number(bill.discountAmount || 0),
+    cgstRate: bill.cgstRate ?? 0,
+    sgstRate: bill.sgstRate ?? 0,
+    cgstAmount: Number.isInteger(bill.cgstPaise) ? paiseToRupees(bill.cgstPaise) : Number(bill.cgstAmount || 0),
+    sgstAmount: Number.isInteger(bill.sgstPaise) ? paiseToRupees(bill.sgstPaise) : Number(bill.sgstAmount || 0),
+    taxRate: bill.taxRate ?? 0,
+    totalTax: Number.isInteger(bill.taxPaise) ? paiseToRupees(bill.taxPaise) : Number(bill.totalTax ?? bill.taxAmount ?? 0),
+    grandTotal: Number.isInteger(bill.grandTotalPaise) ? paiseToRupees(bill.grandTotalPaise) : Number(bill.grandTotal ?? bill.payableAmount ?? 0),
+    refundedTotal: Number.isInteger(bill.refundedTotalPaise) ? paiseToRupees(bill.refundedTotalPaise) : Number(bill.refundedTotal || 0),
+    footerText: (snap.footerText || '').trim(),
+    printerWidth: '58mm',
+  };
 }
 
 export async function getLocalBills(limit = 50) {
@@ -1131,6 +1883,167 @@ export async function updateLocalBillSyncFailure(clientUuid, errorMessage, isNee
       status: isNeedsReview ? 'NEEDS_REVIEW' : 'DEFINITIVELY_FAILED',
     });
   });
+}
+
+// =============================================================================
+// ONE-YEAR IST BILL ARCHIVAL (PHASE 6D — MANAGER ONLY, NEVER DELETES HISTORY)
+// =============================================================================
+
+const ARCHIVABLE_TERMINAL_STATUSES = new Set([
+  'PAID',
+  'CANCELLED',
+  'REFUNDED',
+  'PARTIALLY_REFUNDED',
+]);
+
+/**
+ * Returns YYYY-MM-DD in Asia/Kolkata exactly 1 calendar year before referenceDateMs.
+ * Uses IST calendar arithmetic (never UTC toISOString).
+ */
+export function computeIstOneYearCutoffDate(referenceDateMs = Date.now()) {
+  const todayIst = formatIstDate(referenceDateMs);
+  const [yStr, mStr, dStr] = todayIst.split('-');
+  const prevYear = Number(yStr) - 1;
+  // Handle leap-day Feb 29 safely -> Feb 28 on non-leap year
+  if (mStr === '02' && dStr === '29') {
+    const isLeap = (prevYear % 4 === 0 && prevYear % 100 !== 0) || prevYear % 400 === 0;
+    if (!isLeap) {
+      return `${String(prevYear).padStart(4, '0')}-02-28`;
+    }
+  }
+  return `${String(prevYear).padStart(4, '0')}-${mStr}-${dStr}`;
+}
+
+export async function getArchiveEligibleStats(cutoffDateIst = computeIstOneYearCutoffDate()) {
+  const [activeBills, archivedBills] = await Promise.all([
+    db.localBills.toArray(),
+    db.archivedBills.toArray(),
+  ]);
+
+  let eligibleCount = 0;
+  let skippedPendingCount = 0;
+
+  for (const bill of activeBills) {
+    const billDateIst = bill.billDateIst || formatIstDate(bill.createdAt || Date.now());
+    if (billDateIst < cutoffDateIst) {
+      if (ARCHIVABLE_TERMINAL_STATUSES.has(bill.status || bill.paymentStatus || 'PAID')) {
+        eligibleCount += 1;
+      } else {
+        skippedPendingCount += 1;
+      }
+    }
+  }
+
+  return {
+    cutoffDateIst,
+    activeTotalCount: activeBills.length,
+    eligibleCount,
+    skippedPendingCount,
+    archivedTotalCount: archivedBills.length,
+  };
+}
+
+/**
+ * Moves terminal bills strictly older than cutoffDateIst (default 1 IST year ago)
+ * into archivedBills + archivedBillItems atomically while preserving billSequences and audit logs.
+ * Pending/unresolved transactions are NEVER archived. Safe to run repeatedly.
+ */
+export async function archiveOldLocalBills({
+  actorId,
+  actorRole,
+  referenceDateMs = Date.now(),
+  cutoffDateIst: explicitCutoff,
+} = {}) {
+  const actor = await assertManagerPermission({ actorId, actorRole }, 'archive historical bills');
+  const cutoffDateIst = explicitCutoff || computeIstOneYearCutoffDate(referenceDateMs);
+  const now = Date.now();
+  const { billDateIst: actionDateIst } = getIstPeriodKeys(now);
+
+  return await db.transaction(
+    'rw',
+    [db.localBills, db.localBillItems, db.archivedBills, db.archivedBillItems, db.billEvents],
+    async () => {
+      const [activeBills, existingArchived] = await Promise.all([
+        db.localBills.toArray(),
+        db.archivedBills.toArray(),
+      ]);
+
+      const archivedUuids = new Set(existingArchived.map((b) => b.clientUuid));
+      let archivedCount = 0;
+      let archivedItemsCount = 0;
+      let skippedPendingCount = 0;
+
+      for (const bill of activeBills) {
+        const bDate = bill.billDateIst || formatIstDate(bill.createdAt || now);
+        if (bDate >= cutoffDateIst) continue;
+
+        const st = bill.status || bill.paymentStatus || 'PAID';
+        if (!ARCHIVABLE_TERMINAL_STATUSES.has(st)) {
+          skippedPendingCount += 1;
+          continue;
+        }
+
+        const lineItems = await db.localBillItems.where('clientUuid').equals(bill.clientUuid).toArray();
+
+        if (!archivedUuids.has(bill.clientUuid)) {
+          const archivedRecord = {
+            ...bill,
+            isArchived: true,
+            archivedAt: now,
+            archivedByStaffId: actor.id,
+            archivedByName: actor.fullName || actor.username,
+          };
+          delete archivedRecord.id;
+
+          const newArchId = await db.archivedBills.add(archivedRecord);
+          archivedUuids.add(bill.clientUuid);
+
+          if (lineItems.length > 0) {
+            const archItems = lineItems.map((it) => {
+              const copy = {
+                ...it,
+                archivedBillId: newArchId,
+              };
+              delete copy.id;
+              return copy;
+            });
+            await db.archivedBillItems.bulkAdd(archItems);
+            archivedItemsCount += archItems.length;
+          }
+
+          await db.billEvents.add({
+            billClientUuid: bill.clientUuid,
+            billNumber: bill.billNumber,
+            eventType: 'ARCHIVED',
+            statusAfter: st,
+            paymentMethod: bill.paymentMethod,
+            amountPaise: bill.grandTotalPaise,
+            actorStaffId: actor.id,
+            actorName: actor.fullName || actor.username,
+            reason: `Archived bills older than IST cutoff ${cutoffDateIst}`,
+            businessDateIst: actionDateIst,
+            createdAt: now,
+          });
+        }
+
+        // Remove moved active row after confirmed archival copy in same atomic tx
+        if (bill.id !== undefined) {
+          await db.localBills.delete(bill.id);
+        }
+        if (lineItems.length > 0) {
+          await db.localBillItems.where('clientUuid').equals(bill.clientUuid).delete();
+        }
+        archivedCount += 1;
+      }
+
+      return {
+        cutoffDateIst,
+        archivedCount,
+        archivedItemsCount,
+        skippedPendingCount,
+      };
+    }
+  );
 }
 
 // =============================================================================
@@ -1213,10 +2126,19 @@ export async function clearOfflineLeases() {
 // STANDALONE LOCAL CATALOG, CUSTOMER & STAFF CRUD (PHASE 6B)
 // =============================================================================
 
-function assertManagerPermission(options = {}, actionLabel = 'perform this action') {
-  if (options?.actorRole && options.actorRole !== 'MANAGER') {
+async function assertManagerPermission(options = {}, actionLabel = 'perform this action') {
+  if (options?.actorRole !== 'MANAGER') {
     throw new Error(`Permission denied: Only a POS Manager can ${actionLabel}.`);
   }
+  const actorId = options?.actorId;
+  if (actorId === undefined || actorId === null || !Number.isFinite(Number(actorId))) {
+    throw new Error(`Permission denied: Verified active Manager identity is required to ${actionLabel}.`);
+  }
+  const actor = await db.localStaff.get(Number(actorId));
+  if (!actor || !actor.active || actor.role !== 'MANAGER') {
+    throw new Error(`Permission denied: Manager account is missing, inactive, or unauthorized to ${actionLabel}.`);
+  }
+  return actor;
 }
 
 export function normalizeIndianPhone(raw) {
@@ -1315,7 +2237,7 @@ export async function getLocalCatalog() {
 }
 
 export async function saveLocalCategory(payload = {}, options = {}) {
-  assertManagerPermission(options, 'manage categories');
+  await assertManagerPermission(options, 'manage categories');
 
   const name = String(payload.name || '').trim();
   if (!name) {
@@ -1360,7 +2282,7 @@ export async function saveLocalCategory(payload = {}, options = {}) {
 }
 
 export async function deleteLocalCategory(categoryId, options = {}) {
-  assertManagerPermission(options, 'delete categories');
+  await assertManagerPermission(options, 'delete categories');
 
   return await db.transaction('rw', db.categories, db.menuItems, async () => {
     const numId = Number(categoryId);
@@ -1374,7 +2296,7 @@ export async function deleteLocalCategory(categoryId, options = {}) {
 }
 
 export async function saveLocalMenuItem(payload = {}, options = {}) {
-  assertManagerPermission(options, 'manage menu items');
+  await assertManagerPermission(options, 'manage menu items');
 
   const name = String(payload.name || '').trim();
   if (!name) {
@@ -1432,7 +2354,7 @@ export async function saveLocalMenuItem(payload = {}, options = {}) {
 }
 
 export async function toggleLocalMenuItemAvailability(itemId, available, options = {}) {
-  assertManagerPermission(options, 'toggle item availability');
+  await assertManagerPermission(options, 'toggle item availability');
 
   return await db.transaction('rw', db.menuItems, async () => {
     const existing = await db.menuItems.get(Number(itemId));
@@ -1450,7 +2372,7 @@ export async function toggleLocalMenuItemAvailability(itemId, available, options
 }
 
 export async function deleteLocalMenuItem(itemId, options = {}) {
-  assertManagerPermission(options, 'delete menu items');
+  await assertManagerPermission(options, 'delete menu items');
   const numId = Number(itemId);
   await db.menuItems.delete(numId);
   return { deletedId: numId };
@@ -1606,8 +2528,11 @@ export async function getLocalStaffByUsernameForAuth(username) {
 }
 
 export async function saveLocalStaffRecord(staffPayload = {}, options = {}) {
-  if (options?.requireManagerPermission !== false && !options?.isInitialSetup) {
-    assertManagerPermission(options, 'manage POS staff accounts');
+  const isInitialSetup = options?.isInitialSetup === true;
+  if (!isInitialSetup) {
+    if (options?.actorRole !== 'MANAGER' || options?.actorId === undefined || options?.actorId === null) {
+      throw new Error('Permission denied: Authenticated POS Manager identity is required to manage POS staff accounts.');
+    }
   }
 
   const username = normalizeStaffUsername(staffPayload.username);
@@ -1625,10 +2550,26 @@ export async function saveLocalStaffRecord(staffPayload = {}, options = {}) {
     throw new Error('Role must be MANAGER or CASHIER.');
   }
 
+  if (isInitialSetup && role !== 'MANAGER') {
+    throw new Error('First-time local POS setup must create a MANAGER account.');
+  }
+
   const now = Date.now();
 
   return await db.transaction('rw', db.localStaff, async () => {
     const allStaff = await db.localStaff.toArray();
+
+    if (isInitialSetup) {
+      if (allStaff.length > 0) {
+        throw new Error('POS terminal is already initialized with local staff accounts. Please sign in.');
+      }
+    } else {
+      const actor = allStaff.find((s) => Number(s.id) === Number(options.actorId));
+      if (!actor || !actor.active || actor.role !== 'MANAGER') {
+        throw new Error('Permission denied: Only an active POS Manager can manage POS staff accounts.');
+      }
+    }
+
     const isEdit = staffPayload.id !== undefined && staffPayload.id !== null;
     const existing = isEdit ? allStaff.find((s) => Number(s.id) === Number(staffPayload.id)) : null;
 
@@ -1698,11 +2639,17 @@ export async function recordLocalStaffLogin(staffId) {
 }
 
 export async function deleteLocalStaffRecord(staffId, options = {}) {
-  assertManagerPermission(options, 'delete POS staff accounts');
+  if (options?.actorRole !== 'MANAGER' || options?.actorId === undefined || options?.actorId === null) {
+    throw new Error('Permission denied: Authenticated POS Manager identity is required to delete POS staff accounts.');
+  }
   const numId = Number(staffId);
 
   return await db.transaction('rw', db.localStaff, async () => {
     const allStaff = await db.localStaff.toArray();
+    const actor = allStaff.find((s) => Number(s.id) === Number(options.actorId));
+    if (!actor || !actor.active || actor.role !== 'MANAGER') {
+      throw new Error('Permission denied: Only an active POS Manager can delete POS staff accounts.');
+    }
     const target = allStaff.find((s) => Number(s.id) === numId);
     if (!target) {
       throw new Error('Staff account not found.');
@@ -1724,59 +2671,262 @@ export async function deleteLocalStaffRecord(staffId, options = {}) {
 }
 
 // =============================================================================
-// BACKUP & RESTORE DATA EXTRACTION (Safe for v3 Unique Indexes)
+// FULL VERSIONED BACKUP & RESTORE (PHASE 6E — TRANSACTIONAL, ZERO OVERWRITE)
 // =============================================================================
 
-export async function exportAllLocalData() {
-  const [bills, items, queue, devices, settings, meta, sequences] = await Promise.all([
+const SENSITIVE_SETTING_KEYS = new Set([
+  'google_drive_oauth_token',
+  'oauth_access_token',
+  'oauth_secret',
+]);
+
+export async function exportBackupPayload() {
+  const [
+    localBills,
+    localBillItems,
+    billEvents,
+    archivedBills,
+    archivedBillItems,
+    categories,
+    menuItems,
+    customers,
+    localStaffRaw,
+    appSettingsRaw,
+    draftOrder,
+    billSequences,
+    syncQueue,
+    syncMetadata,
+  ] = await Promise.all([
     db.localBills.toArray(),
     db.localBillItems.toArray(),
-    db.syncQueue.toArray(),
-    db.deviceRegistration.toArray(),
+    db.billEvents.toArray(),
+    db.archivedBills.toArray(),
+    db.archivedBillItems.toArray(),
+    db.categories.toArray(),
+    db.menuItems.toArray(),
+    db.customers.toArray(),
+    db.localStaff.toArray(),
     db.appSettings.toArray(),
-    db.syncMetadata.toArray(),
+    db.draftOrder.toArray(),
     db.billSequences.toArray(),
+    db.syncQueue.toArray(),
+    db.syncMetadata.toArray(),
   ]);
+
+  // Never include plaintext PINs or temporary OAuth/session secrets in backups
+  const localStaff = localStaffRaw.map((s) => {
+    const clean = { ...s };
+    delete clean.pin;
+    return clean;
+  });
+  const appSettings = appSettingsRaw.filter((s) => !SENSITIVE_SETTING_KEYS.has(s.key));
 
   return {
     schemaVersion: CURRENT_SCHEMA_VERSION,
-    version: '1.0.0',
+    localBills,
+    localBillItems,
+    billEvents,
+    archivedBills,
+    archivedBillItems,
+    categories,
+    menuItems,
+    customers,
+    localStaff,
+    appSettings,
+    draftOrder,
+    billSequences,
+    syncQueue,
+    syncMetadata,
+  };
+}
+
+export async function exportAllLocalData() {
+  const payload = await exportBackupPayload();
+  return {
+    ...payload,
+    version: '2.0.0',
     exportedAt: new Date().toISOString(),
-    bills,
-    items,
-    queue,
-    devices,
-    settings,
-    metadata: meta,
-    sequences,
+    bills: payload.localBills,
+    items: payload.localBillItems,
+    queue: payload.syncQueue,
+    settings: payload.appSettings,
+    metadata: payload.syncMetadata,
+    sequences: payload.billSequences,
   };
 }
 
 /**
- * Safely imports backup JSON (including older v1 backups) into the v3 database:
- * - Runs normalizeBillRecord() to repair missing UUIDs, billNumbers, billDateIst, and totals.
- * - Pre-checks unique constraints (clientUuid, localReference, billNumber) and skips/reports
- *   conflicting rows instead of crashing with ConstraintError.
- * - Remaps localBillId on restored localBillItems to the newly created localBills.id.
- * - Updates billSequences so subsequent bills remain monotonic.
+ * Inspects a parsed backup data object against IndexedDB without mutating anything
+ * to report incoming vs duplicate conflicts accurately.
  */
-export async function importLocalData(backupJson) {
-  if (!backupJson || (!backupJson.bills && !backupJson.localBills)) {
+export async function previewBackupMerge(backupJson) {
+  if (!backupJson || (!Array.isArray(backupJson.bills) && !Array.isArray(backupJson.localBills))) {
     throw new Error('Invalid backup data format: missing bills array');
   }
 
   const rawBills = backupJson.localBills || backupJson.bills || [];
+  const rawArchived = Array.isArray(backupJson.archivedBills) ? backupJson.archivedBills : [];
+  const rawStaff = Array.isArray(backupJson.localStaff) ? backupJson.localStaff : [];
+  const rawCategories = Array.isArray(backupJson.categories) ? backupJson.categories : [];
+  const rawMenuItems = Array.isArray(backupJson.menuItems) ? backupJson.menuItems : [];
+  const rawCustomers = Array.isArray(backupJson.customers) ? backupJson.customers : [];
+  const rawEvents = Array.isArray(backupJson.billEvents) ? backupJson.billEvents : [];
+
+  const [existingActive, existingArchived, existingStaff, existingCust, existingCats, existingMenu] = await Promise.all([
+    db.localBills.toArray(),
+    db.archivedBills.toArray(),
+    db.localStaff.toArray(),
+    db.customers.toArray(),
+    db.categories.toArray(),
+    db.menuItems.toArray(),
+  ]);
+
+  const existingUuids = new Set([...existingActive, ...existingArchived].map((b) => b.clientUuid).filter(Boolean));
+  const existingNums = new Set([...existingActive, ...existingArchived].map((b) => b.billNumber).filter(Boolean));
+  const existingRefs = new Set([...existingActive, ...existingArchived].map((b) => b.localReference).filter(Boolean));
+  const existingUsernames = new Set(existingStaff.map((s) => s.username));
+  const existingPhones = new Set(existingCust.map((c) => c.phone));
+  const existingCatIds = new Set(existingCats.map((c) => Number(c.id)));
+  const existingMenuIds = new Set(existingMenu.map((m) => Number(m.id)));
+
+  let billsNew = 0;
+  let billsSkipped = 0;
+  for (const rb of rawBills) {
+    if (
+      (rb.clientUuid && existingUuids.has(String(rb.clientUuid).trim())) ||
+      (rb.billNumber && existingNums.has(String(rb.billNumber).trim())) ||
+      (rb.localReference && existingRefs.has(String(rb.localReference).trim()))
+    ) {
+      billsSkipped += 1;
+    } else {
+      billsNew += 1;
+    }
+  }
+
+  let archivedNew = 0;
+  let archivedSkipped = 0;
+  for (const ab of rawArchived) {
+    if (
+      (ab.clientUuid && existingUuids.has(String(ab.clientUuid).trim())) ||
+      (ab.billNumber && existingNums.has(String(ab.billNumber).trim()))
+    ) {
+      archivedSkipped += 1;
+    } else {
+      archivedNew += 1;
+    }
+  }
+
+  let staffNew = 0;
+  let staffSkipped = 0;
+  for (const st of rawStaff) {
+    if (existingUsernames.has(normalizeStaffUsername(st.username))) staffSkipped += 1;
+    else staffNew += 1;
+  }
+
+  let customersNew = 0;
+  let customersSkipped = 0;
+  for (const c of rawCustomers) {
+    if (existingPhones.has(normalizeIndianPhone(c.phone))) customersSkipped += 1;
+    else customersNew += 1;
+  }
+
+  return {
+    toImport: {
+      bills: billsNew,
+      archivedBills: archivedNew,
+      staff: staffNew,
+      categories: rawCategories.filter((c) => !existingCatIds.has(Number(c.id))).length,
+      menuItems: rawMenuItems.filter((m) => !existingMenuIds.has(Number(m.id))).length,
+      customers: customersNew,
+      billEvents: rawEvents.length,
+    },
+    conflictsSkipped: {
+      bills: billsSkipped,
+      archivedBills: archivedSkipped,
+      staff: staffSkipped,
+      customers: customersSkipped,
+    },
+  };
+}
+
+/**
+ * Safely merges a validated backup payload (v1 through current v5) into IndexedDB
+ * in a single atomic transaction without overwriting existing bills/users or dropping constraints.
+ */
+export async function importLocalData(backupJson, options = {}) {
+  if (!backupJson || (!Array.isArray(backupJson.bills) && !Array.isArray(backupJson.localBills))) {
+    throw new Error('Invalid backup data format: missing bills array');
+  }
+
+  const staffCounts = await countLocalStaff();
+  if (staffCounts.total > 0 || options?.actorId !== undefined || options?.actorRole !== undefined) {
+    await assertManagerPermission(options, 'restore POS backup data');
+  }
+
+  const incomingSchema = Number(backupJson.schemaVersion || 1);
+  if (!Number.isFinite(incomingSchema) || incomingSchema < 1) {
+    throw new Error(`Invalid backup schemaVersion: '${backupJson.schemaVersion}'.`);
+  }
+  if (incomingSchema > CURRENT_SCHEMA_VERSION) {
+    throw new Error(
+      `Unsupported backup schemaVersion ${incomingSchema} (this POS version supports up to schema v${CURRENT_SCHEMA_VERSION}).`
+    );
+  }
+
+  const rawBills = backupJson.localBills || backupJson.bills || [];
   const rawItems = backupJson.localBillItems || backupJson.items || [];
+  const rawEvents = Array.isArray(backupJson.billEvents) ? backupJson.billEvents : [];
+  const rawArchivedBills = Array.isArray(backupJson.archivedBills) ? backupJson.archivedBills : [];
+  const rawArchivedItems = Array.isArray(backupJson.archivedBillItems) ? backupJson.archivedBillItems : [];
+  const rawCategories = Array.isArray(backupJson.categories) ? backupJson.categories : [];
+  const rawMenuItems = Array.isArray(backupJson.menuItems) ? backupJson.menuItems : [];
+  const rawCustomers = Array.isArray(backupJson.customers) ? backupJson.customers : [];
+  const rawStaff = Array.isArray(backupJson.localStaff) ? backupJson.localStaff : [];
+  const rawSettings = Array.isArray(backupJson.appSettings)
+    ? backupJson.appSettings
+    : (Array.isArray(backupJson.settings) ? backupJson.settings : []);
+  const rawSequences = Array.isArray(backupJson.billSequences)
+    ? backupJson.billSequences
+    : (Array.isArray(backupJson.sequences) ? backupJson.sequences : []);
   const rawQueue = backupJson.syncQueue || backupJson.queue || [];
 
   return await db.transaction(
     'rw',
-    [db.localBills, db.localBillItems, db.syncQueue, db.billSequences, db.archivedBills],
+    [
+      db.localBills,
+      db.localBillItems,
+      db.billEvents,
+      db.archivedBills,
+      db.archivedBillItems,
+      db.categories,
+      db.menuItems,
+      db.customers,
+      db.localStaff,
+      db.appSettings,
+      db.billSequences,
+      db.syncQueue,
+    ],
     async () => {
-      const [existingActive, existingArchived, existingSeqs] = await Promise.all([
+      const [
+        existingActive,
+        existingArchived,
+        existingSeqs,
+        existingStaff,
+        existingCats,
+        existingMenu,
+        existingCust,
+        existingSettings,
+        existingEvents,
+      ] = await Promise.all([
         db.localBills.toArray(),
         db.archivedBills.toArray(),
         db.billSequences.toArray(),
+        db.localStaff.toArray(),
+        db.categories.toArray(),
+        db.menuItems.toArray(),
+        db.customers.toArray(),
+        db.appSettings.toArray(),
+        db.billEvents.toArray(),
       ]);
 
       const existingUuids = new Set();
@@ -1786,6 +2936,11 @@ export async function importLocalData(backupJson) {
 
       for (const s of existingSeqs) {
         seqByDate.set(s.dateIst, s.lastSeq || 0);
+      }
+      for (const s of rawSequences) {
+        if (s?.dateIst) {
+          seqByDate.set(s.dateIst, Math.max(seqByDate.get(s.dateIst) || 0, Number(s.lastSeq || 0)));
+        }
       }
 
       for (const row of [...existingActive, ...existingArchived]) {
@@ -1803,7 +2958,96 @@ export async function importLocalData(backupJson) {
         }
       }
 
-      // Group raw items by original bill id / clientUuid so subtotal repair & remapping work cleanly
+      // 1. Merge Categories & Menu Items safely (skip existing IDs so live items aren't clobbered)
+      let importedCategories = 0;
+      const existingCatIds = new Set(existingCats.map((c) => Number(c.id)));
+      const existingCatNames = new Set(existingCats.map((c) => String(c.name || '').trim().toLowerCase()));
+      for (const c of rawCategories) {
+        if (c?.id === undefined || existingCatIds.has(Number(c.id))) continue;
+        const cName = String(c.name || '').trim().toLowerCase();
+        if (cName && existingCatNames.has(cName)) continue;
+        await db.categories.put({
+          ...c,
+          id: Number(c.id),
+          displayOrder: Number.isFinite(Number(c.displayOrder)) ? Number(c.displayOrder) : 0,
+          active: c.active !== false,
+        });
+        existingCatIds.add(Number(c.id));
+        if (cName) existingCatNames.add(cName);
+        importedCategories += 1;
+      }
+
+      let importedMenuItems = 0;
+      const existingMenuIds = new Set(existingMenu.map((m) => Number(m.id)));
+      for (const m of rawMenuItems) {
+        if (m?.id === undefined || existingMenuIds.has(Number(m.id))) continue;
+        const pricePaise = Number.isInteger(m.pricePaise) ? m.pricePaise : toPaise(m.price ?? 0);
+        await db.menuItems.put({
+          ...m,
+          id: Number(m.id),
+          pricePaise,
+          price: paiseToRupees(pricePaise),
+          veg: m.veg !== undefined ? Boolean(m.veg) : true,
+          available: m.available !== false,
+          active: m.active !== false,
+        });
+        existingMenuIds.add(Number(m.id));
+        importedMenuItems += 1;
+      }
+
+      // 2. Merge Customers safely (skip duplicate phones)
+      let importedCustomers = 0;
+      const existingPhones = new Set(existingCust.map((c) => c.phone));
+      let nextCustId = existingCust.reduce((max, c) => Math.max(max, Number(c.id) || 0), 0) + 1;
+      for (const c of rawCustomers) {
+        const phone = normalizeIndianPhone(c.phone);
+        if (!phone || existingPhones.has(phone)) continue;
+        const totalSpentPaise = Number.isInteger(c.totalSpentPaise) ? c.totalSpentPaise : toPaise(c.totalSpent ?? 0);
+        const rec = {
+          ...c,
+          id: nextCustId++,
+          phone,
+          totalSpentPaise,
+          totalSpent: paiseToRupees(totalSpentPaise),
+        };
+        await db.customers.add(rec);
+        existingPhones.add(phone);
+        importedCustomers += 1;
+      }
+
+      // 3. Merge Local Staff safely (preserve PBKDF2 hashes, NEVER store plaintext pin, skip colliding usernames)
+      let importedStaff = 0;
+      const existingUsernames = new Set(existingStaff.map((s) => s.username));
+      for (const st of rawStaff) {
+        const uname = normalizeStaffUsername(st.username);
+        if (!uname || existingUsernames.has(uname) || !st.pinSaltHex || !st.pinHashHex) continue;
+        const cleanStaff = {
+          username: uname,
+          fullName: String(st.fullName || uname).trim(),
+          role: st.role === 'MANAGER' ? 'MANAGER' : 'CASHIER',
+          active: st.active !== false,
+          pinSaltHex: st.pinSaltHex,
+          pinHashHex: st.pinHashHex,
+          createdAt: st.createdAt || Date.now(),
+          updatedAt: st.updatedAt || Date.now(),
+          lastLoginAt: st.lastLoginAt ?? null,
+        };
+        await db.localStaff.add(cleanStaff);
+        existingUsernames.add(uname);
+        importedStaff += 1;
+      }
+
+      // 4. Restore Restaurant/Printer Settings if not yet configured or overwrite when missing
+      const existingSettingKeys = new Set(existingSettings.map((s) => s.key));
+      for (const s of rawSettings) {
+        if (!s?.key || SENSITIVE_SETTING_KEYS.has(s.key)) continue;
+        if (!existingSettingKeys.has(s.key)) {
+          await db.appSettings.put(s);
+          existingSettingKeys.add(s.key);
+        }
+      }
+
+      // 5. Merge Active Local Bills & Items cleanly
       const rawItemsByUuid = new Map();
       const rawItemsByOldId = new Map();
       for (const it of rawItems) {
@@ -1829,38 +3073,26 @@ export async function importLocalData(backupJson) {
         seenLocalRefs: new Set(existingLocalRefs),
         seqByDate,
       };
-
-      const uuidMap = new Map(); // originalUuid -> finalUuid
-      const insertedBillIdByUuid = new Map();
+      const uuidMap = new Map();
 
       for (const rawBill of rawBills) {
         const origUuid = typeof rawBill?.clientUuid === 'string' ? rawBill.clientUuid.trim() : '';
         const origBillNum = typeof rawBill?.billNumber === 'string' ? rawBill.billNumber.trim() : '';
         const origLocalRef = typeof rawBill?.localReference === 'string' ? rawBill.localReference.trim() : '';
 
-        // Skip rows whose explicit unique identifiers already exist in database
         if (origUuid && existingUuids.has(origUuid)) {
           skippedBills += 1;
-          skippedReasons.push({
-            identifier: origBillNum || origLocalRef || origUuid,
-            reason: 'Already exists (duplicate clientUuid)',
-          });
+          skippedReasons.push({ identifier: origBillNum || origLocalRef || origUuid, reason: 'Already exists (duplicate clientUuid)' });
           continue;
         }
         if (origBillNum && existingBillNums.has(origBillNum)) {
           skippedBills += 1;
-          skippedReasons.push({
-            identifier: origBillNum,
-            reason: `Bill number '${origBillNum}' already exists in database`,
-          });
+          skippedReasons.push({ identifier: origBillNum, reason: `Bill number '${origBillNum}' already exists in database` });
           continue;
         }
         if (origLocalRef && existingLocalRefs.has(origLocalRef)) {
           skippedBills += 1;
-          skippedReasons.push({
-            identifier: origLocalRef,
-            reason: `Local reference '${origLocalRef}' already exists in database`,
-          });
+          skippedReasons.push({ identifier: origLocalRef, reason: `Local reference '${origLocalRef}' already exists in database` });
           continue;
         }
 
@@ -1877,11 +3109,8 @@ export async function importLocalData(backupJson) {
         existingUuids.add(normalized.clientUuid);
         existingBillNums.add(normalized.billNumber);
         existingLocalRefs.add(normalized.localReference);
-
         if (origUuid) uuidMap.set(origUuid, normalized.clientUuid);
-        insertedBillIdByUuid.set(normalized.clientUuid, newBillId);
 
-        // Import associated line items with remapped localBillId & integer paise
         for (const it of matchedItems) {
           const unitPricePaise = Number.isInteger(it?.unitPricePaise)
             ? Math.max(0, it.unitPricePaise)
@@ -1893,6 +3122,8 @@ export async function importLocalData(backupJson) {
             localBillId: newBillId,
             clientUuid: normalized.clientUuid,
             menuItemId: it.menuItemId ?? it.id,
+            categoryId: it.categoryId ?? null,
+            categoryName: it.categoryName ?? null,
             name: it.name || 'Item',
             unitPricePaise,
             unitPrice: paiseToRupees(unitPricePaise),
@@ -1905,7 +3136,74 @@ export async function importLocalData(backupJson) {
         }
       }
 
-      // Sync queue items (only for newly imported bills or non-existing uuids)
+      // 6. Merge Archived Bills & Archived Bill Items safely
+      let importedArchivedBills = 0;
+      const archItemsByUuid = new Map();
+      for (const ait of rawArchivedItems) {
+        if (ait.clientUuid) {
+          if (!archItemsByUuid.has(ait.clientUuid)) archItemsByUuid.set(ait.clientUuid, []);
+          archItemsByUuid.get(ait.clientUuid).push(ait);
+        }
+      }
+
+      for (const rawArch of rawArchivedBills) {
+        const origUuid = typeof rawArch?.clientUuid === 'string' ? rawArch.clientUuid.trim() : '';
+        const origBillNum = typeof rawArch?.billNumber === 'string' ? rawArch.billNumber.trim() : '';
+        if ((origUuid && existingUuids.has(origUuid)) || (origBillNum && existingBillNums.has(origBillNum))) {
+          skippedBills += 1;
+          continue;
+        }
+        const matchedArchItems = (origUuid ? archItemsByUuid.get(origUuid) : null) || [];
+        const normalizedArch = normalizeBillRecord(rawArch, matchedArchItems, trackers);
+        normalizedArch.isArchived = true;
+        normalizedArch.archivedAt = rawArch.archivedAt || Date.now();
+        delete normalizedArch.id;
+
+        const newArchId = await db.archivedBills.add(normalizedArch);
+        existingUuids.add(normalizedArch.clientUuid);
+        existingBillNums.add(normalizedArch.billNumber);
+        existingLocalRefs.add(normalizedArch.localReference);
+        importedArchivedBills += 1;
+
+        for (const ait of matchedArchItems) {
+          const unitPricePaise = Number.isInteger(ait?.unitPricePaise)
+            ? Math.max(0, ait.unitPricePaise)
+            : Math.max(0, toPaise(ait?.unitPrice ?? ait?.price ?? 0));
+          const quantity = Math.max(1, Math.trunc(Number(ait?.quantity || 1)));
+          const subtotalPaise = unitPricePaise * quantity;
+          await db.archivedBillItems.add({
+            archivedBillId: newArchId,
+            clientUuid: normalizedArch.clientUuid,
+            menuItemId: ait.menuItemId ?? ait.id,
+            categoryId: ait.categoryId ?? null,
+            categoryName: ait.categoryName ?? null,
+            name: ait.name || 'Item',
+            unitPricePaise,
+            unitPrice: paiseToRupees(unitPricePaise),
+            quantity,
+            subtotalPaise,
+            subtotal: paiseToRupees(subtotalPaise),
+            notes: ait.notes ?? null,
+          });
+        }
+      }
+
+      // 7. Merge Bill Events Audit Trail (deduplicate by clientUuid+eventType+createdAt)
+      let importedEvents = 0;
+      const seenEventKeys = new Set(existingEvents.map((ev) => `${ev.billClientUuid}|${ev.eventType}|${ev.createdAt}`));
+      for (const ev of rawEvents) {
+        const mappedUuid = (ev.billClientUuid && uuidMap.get(ev.billClientUuid)) || ev.billClientUuid;
+        if (!mappedUuid) continue;
+        const key = `${mappedUuid}|${ev.eventType}|${ev.createdAt}`;
+        if (seenEventKeys.has(key)) continue;
+        const cleanEv = { ...ev, billClientUuid: mappedUuid };
+        delete cleanEv.id;
+        await db.billEvents.add(cleanEv);
+        seenEventKeys.add(key);
+        importedEvents += 1;
+      }
+
+      // 8. Sync queue legacy items
       for (const q of rawQueue) {
         const mappedUuid = (q.clientUuid && uuidMap.get(q.clientUuid)) || q.clientUuid;
         if (!mappedUuid) continue;
@@ -1918,7 +3216,7 @@ export async function importLocalData(backupJson) {
         }
       }
 
-      // Update billSequences for all restored dates
+      // 9. Update billSequences for all restored dates
       for (const [dateIst, seq] of trackers.seqByDate.entries()) {
         await db.billSequences.put({
           dateIst,
@@ -1929,8 +3227,14 @@ export async function importLocalData(backupJson) {
 
       return {
         bills: importedBillsCount,
+        archivedBills: importedArchivedBills,
         skippedBills,
         items: importedItemsCount,
+        staff: importedStaff,
+        categories: importedCategories,
+        menuItems: importedMenuItems,
+        customers: importedCustomers,
+        events: importedEvents,
         queueItems: importedQueueCount,
         skippedReasons,
       };
@@ -1938,30 +3242,72 @@ export async function importLocalData(backupJson) {
   );
 }
 
-// Aliases for backupRestore.js
-export const exportBackupPayload = async () => {
-  const [localBills, localBillItems, syncQueue, operationRecords, deviceRegistration, appSettings, syncMetadata, billSequences] = await Promise.all([
-    db.localBills.toArray(),
-    db.localBillItems.toArray(),
-    db.syncQueue.toArray(),
-    db.operationRecords.toArray(),
-    db.deviceRegistration.toArray(),
-    db.appSettings.toArray(),
-    db.syncMetadata.toArray(),
-    db.billSequences.toArray(),
-  ]);
+// ---------------------------------------------------------------------------
+// Local USB Thermal Printer Settings (Phase 6F — Manager-only write)
+// ---------------------------------------------------------------------------
+
+export const PRINTER_SETTINGS_KEY = 'printer_settings';
+
+export const DEFAULT_PRINTER_SETTINGS = Object.freeze({
+  connectionType: 'PDF_FALLBACK', // 'USB' | 'SERIAL' | 'PDF_FALLBACK'
+  paperWidth: '58mm', // '58mm' | '80mm'
+  columns: 32,
+  autoCut: true,
+  baudRate: 9600,
+  vendorId: null,
+  productId: null,
+  printerLabel: '',
+  openCashDrawer: false,
+  updatedAt: null,
+});
+
+export function normalizePrinterSettings(raw = {}) {
+  const connectionType = ['USB', 'SERIAL', 'PDF_FALLBACK'].includes(raw.connectionType)
+    ? raw.connectionType
+    : 'PDF_FALLBACK';
+  const paperWidth = raw.paperWidth === '80mm' ? '80mm' : '58mm';
+  const defaultCols = paperWidth === '80mm' ? 42 : 32;
+  const parsedCols = Number(raw.columns);
+  const columns = Number.isInteger(parsedCols) && parsedCols >= 24 && parsedCols <= 64
+    ? parsedCols
+    : defaultCols;
+  const parsedBaud = Number(raw.baudRate);
+  const baudRate = Number.isInteger(parsedBaud) && parsedBaud > 0 ? parsedBaud : 9600;
+
   return {
-    schemaVersion: CURRENT_SCHEMA_VERSION,
-    localBills,
-    localBillItems,
-    syncQueue,
-    operationRecords,
-    deviceRegistration,
-    appSettings,
-    syncMetadata,
-    billSequences,
+    connectionType,
+    paperWidth,
+    columns,
+    autoCut: raw.autoCut !== false,
+    baudRate,
+    vendorId: Number.isInteger(Number(raw.vendorId)) && Number(raw.vendorId) > 0 ? Number(raw.vendorId) : null,
+    productId: Number.isInteger(Number(raw.productId)) && Number(raw.productId) > 0 ? Number(raw.productId) : null,
+    printerLabel: typeof raw.printerLabel === 'string' ? raw.printerLabel.trim().slice(0, 80) : '',
+    openCashDrawer: Boolean(raw.openCashDrawer),
+    updatedAt: raw.updatedAt || null,
   };
-};
+}
+
+export async function getLocalPrinterSettings() {
+  const row = await db.appSettings.get(PRINTER_SETTINGS_KEY);
+  return normalizePrinterSettings(row?.value || DEFAULT_PRINTER_SETTINGS);
+}
+
+export async function saveLocalPrinterSettings(settings = {}, options = {}) {
+  await assertManagerPermission(options, 'save printer settings');
+  const existing = await getLocalPrinterSettings();
+  const normalized = normalizePrinterSettings({
+    ...existing,
+    ...settings,
+    updatedAt: Date.now(),
+  });
+  await db.appSettings.put({
+    key: PRINTER_SETTINGS_KEY,
+    value: normalized,
+    updatedAt: normalized.updatedAt,
+  });
+  return normalized;
+}
 
 export const importBackupPayload = importLocalData;
 export const posDb = db;

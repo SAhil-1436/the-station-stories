@@ -152,11 +152,9 @@ assert(recon.changes.hasChanges === true, 'Reported hasChanges === true');
 assert(recon.changes.droppedItems.length === 2, 'Reported 2 dropped items with reasons');
 assert(recon.changes.priceUpdates.length === 1 && recon.changes.priceUpdates[0].oldPrice === 89 && recon.changes.priceUpdates[0].newPrice === 99, 'Reported price update 89 -> 99');
 
-console.log('\n--- PART A5: PosCheckoutModal Pre-Dispatch Marker Contract Check ---');
+console.log('\n--- PART A5: PosCheckoutModal Local Billing & Tax Settings Contract Check ---');
 const checkoutSrc = readFileSync(join(__dirname, 'src/components/pos/PosCheckoutModal.jsx'), 'utf8');
-const saveMarkerIdx = checkoutSrc.indexOf('const preDispatchMarker = saveAmbiguousMarker(');
-const createPosBillIdx = checkoutSrc.indexOf('await posApi.createPosBill(billPayload, keyToUse)');
-assert(saveMarkerIdx > 0 && createPosBillIdx > saveMarkerIdx, 'saveAmbiguousMarker() is invoked BEFORE posApi.createPosBill()');
+assert(checkoutSrc.includes('await createLocalBill(') && !checkoutSrc.includes('posApi.createPosBill'), 'PosCheckoutModal uses local-authoritative createLocalBill() without online backend POST');
 assert(!checkoutSrc.includes('taxRate: 5.0'), 'Hardcoded taxRate: 5.0 removed from PosCheckoutModal.jsx');
 
 // ============================================================================

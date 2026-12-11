@@ -41,6 +41,29 @@ function createReceiptElement(receipt) {
 
   const hasTax = (Number(receipt.taxRate) > 0 || Number(receipt.totalTax) > 0);
   const hasDiscount = Number(receipt.discountAmount) > 0;
+  const hasRefund = Number(receipt.refundedTotal) > 0;
+  const paymentStatus = receipt.paymentStatus || receipt.status || 'PAID';
+
+  let statusBannerHtml = '';
+  if (paymentStatus === 'PENDING_VERIFICATION') {
+    statusBannerHtml = `
+      <div style="text-align: center; font-size: 7.5px; font-weight: bold; background: #fff3cd; border: 1px solid #d97706; padding: 2px; margin: 3px 0;">
+        PENDING PAYMENT VERIFICATION
+      </div>
+    `;
+  } else if (paymentStatus === 'CANCELLED') {
+    statusBannerHtml = `
+      <div style="text-align: center; font-size: 7.5px; font-weight: bold; background: #fee2e2; border: 1px solid #dc2626; padding: 2px; margin: 3px 0;">
+        BILL CANCELLED
+      </div>
+    `;
+  } else if (paymentStatus === 'REFUNDED' || paymentStatus === 'PARTIALLY_REFUNDED') {
+    statusBannerHtml = `
+      <div style="text-align: center; font-size: 7.5px; font-weight: bold; background: #fef2f2; border: 1px solid #b91c1c; padding: 2px; margin: 3px 0;">
+        ${escapeHtml(paymentStatus.replace('_', ' '))}
+      </div>
+    `;
+  }
 
   // Build Items HTML
   const itemsHtml = (receipt.items && receipt.items.length > 0)
@@ -51,6 +74,7 @@ function createReceiptElement(receipt) {
             <span>${item.quantity} × ${Number(item.unitPrice || 0).toFixed(2)}</span>
             <span style="font-weight: bold; color: #000000;">${Number(item.subtotal || 0).toFixed(2)}</span>
           </div>
+          ${item.notes ? `<div style="font-size: 7.5px; color: #555; font-style: italic; word-break: break-word;">Note: ${escapeHtml(item.notes)}</div>` : ''}
         </div>
       `).join('')
     : '<div style="text-align: center; color: #666; font-style: italic;">No items</div>';
@@ -66,16 +90,13 @@ function createReceiptElement(receipt) {
       ${receipt.gstin ? `<div style="font-size: 8px; font-weight: bold; margin-top: 2px;">GSTIN: ${escapeHtml(receipt.gstin)}</div>` : ''}
     </div>
 
+    ${statusBannerHtml}
+
     <div style="border-bottom: 1px dashed #444; padding-bottom: 4px; margin-bottom: 4px; font-size: 8px;">
       <div style="display: flex; justify-content: space-between;">
         <span>BILL:</span>
         <span style="font-weight: bold;">${escapeHtml(receipt.billNumber || receipt.localReference || '')}</span>
       </div>
-      ${receipt.isOffline ? `
-        <div style="text-align: center; font-size: 7.5px; font-weight: bold; background: #eee; padding: 1px 0; margin: 2px 0;">
-          * OFFLINE PROVISIONAL BILL *
-        </div>
-      ` : ''}
       <div style="display: flex; justify-content: space-between;">
         <span>DATE: ${escapeHtml(receipt.date || '')}</span>
         <span>TIME: ${escapeHtml(receipt.time || '')}</span>
@@ -93,13 +114,19 @@ function createReceiptElement(receipt) {
       ${receipt.customerName ? `
         <div style="display: flex; justify-content: space-between;">
           <span>CUSTOMER:</span>
-          <span>${escapeHtml(receipt.customerName)}</span>
+          <span>${escapeHtml(receipt.customerName)}${receipt.customerPhone ? ` (${escapeHtml(receipt.customerPhone)})` : ''}</span>
         </div>
       ` : ''}
       <div style="display: flex; justify-content: space-between;">
         <span>PAYMENT:</span>
-        <span style="font-weight: bold;">${escapeHtml(receipt.paymentMethod || 'CASH')}</span>
+        <span style="font-weight: bold;">${escapeHtml(receipt.paymentMethod || 'CASH')} • ${escapeHtml(paymentStatus)}</span>
       </div>
+      ${receipt.paymentReference ? `
+        <div style="display: flex; justify-content: space-between; font-size: 7.5px; color: #444;">
+          <span>REF:</span>
+          <span>${escapeHtml(receipt.paymentReference)}</span>
+        </div>
+      ` : ''}
     </div>
 
     <!-- Items Header -->
@@ -126,21 +153,38 @@ function createReceiptElement(receipt) {
         </div>
       ` : ''}
       ${hasTax ? `
-        <div style="display: flex; justify-content: space-between; margin-bottom: 1px;">
-          <span>TAX (${receipt.taxRate}%):</span>
-          <span>${formatINR(receipt.totalTax)}</span>
-        </div>
+        ${(Number(receipt.cgstRate) > 0 || Number(receipt.sgstRate) > 0) ? `
+          <div style="display: flex; justify-content: space-between; margin-bottom: 1px;">
+            <span>CGST (${receipt.cgstRate}%):</span>
+            <span>${formatINR(receipt.cgstAmount)}</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; margin-bottom: 1px;">
+            <span>SGST (${receipt.sgstRate}%):</span>
+            <span>${formatINR(receipt.sgstAmount)}</span>
+          </div>
+        ` : `
+          <div style="display: flex; justify-content: space-between; margin-bottom: 1px;">
+            <span>GST (${receipt.taxRate}%):</span>
+            <span>${formatINR(receipt.totalTax)}</span>
+          </div>
+        `}
       ` : ''}
       <div style="display: flex; justify-content: space-between; font-weight: bold; font-size: 10.5px; border-top: 1px solid #222; padding-top: 3px; margin-top: 2px;">
         <span>TOTAL:</span>
         <span>${formatINR(receipt.grandTotal)}</span>
       </div>
+      ${hasRefund ? `
+        <div style="display: flex; justify-content: space-between; font-weight: bold; font-size: 8px; color: #991b1b; margin-top: 2px;">
+          <span>REFUNDED:</span>
+          <span>-${formatINR(receipt.refundedTotal)}</span>
+        </div>
+      ` : ''}
     </div>
 
     <!-- Footer -->
     <div style="text-align: center; font-size: 8px; color: #333333; padding-top: 2px;">
-      ${receipt.footerText ? `<div style="font-weight: bold;">${escapeHtml(receipt.footerText)}</div>` : '<div style="font-weight: bold;">THANK YOU! PLEASE VISIT AGAIN</div>'}
-      <div style="font-size: 7px; color: #777; margin-top: 2px;">The Station Stories • 58mm Thermal Invoice</div>
+      ${receipt.footerText ? `<div style="font-weight: bold;">${escapeHtml(receipt.footerText)}</div>` : ''}
+      <div style="font-size: 7px; color: #666; margin-top: 2px;">58mm Local Counter Invoice</div>
     </div>
   `;
 

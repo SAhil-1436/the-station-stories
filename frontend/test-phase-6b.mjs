@@ -246,6 +246,7 @@ async function runPhase6BTests() {
 
       return {
         verno: mod.db.verno,
+        expectedVerno: mod.CURRENT_SCHEMA_VERSION,
         staffStoreExists,
         itemPricePaise: item?.pricePaise,
         itemPrice: item?.price,
@@ -257,7 +258,7 @@ async function runPhase6BTests() {
       };
     `);
 
-    assert(migResult.verno === 4, `Dexie cleanly upgraded v3 -> v4 (verno === ${migResult.verno})`);
+    assert(migResult.verno >= 4 && migResult.verno === migResult.expectedVerno, `Dexie cleanly upgraded v3 -> v4+ (verno === ${migResult.verno})`);
     assert(migResult.staffStoreExists, 'localStaff store created in Dexie v4');
     assert(migResult.itemPricePaise === 3550 && migResult.itemPrice === 35.5, 'v4 upgrade backfilled integer pricePaise on existing menuItems');
     assert(migResult.custPhone === '9876543210' && migResult.custTotalSpentPaise === 25000, 'v4 upgrade normalized customer phone & totalSpentPaise');
@@ -274,28 +275,60 @@ async function runPhase6BTests() {
       // Start fresh localStaff for auth lifecycle check
       await dbMod.db.localStaff.clear();
 
-      // 2a. Setup first Manager
-      const manager = await authMod.setupFirstLocalManager({
-        username: 'Owner1',
-        fullName: 'Sahil Owner',
-        pin: '2468',
-      });
+      // 2a. Concurrent first-time setup attempt -> strictly ONE succeeds atomically
+      const raceResults = await Promise.allSettled([
+        authMod.setupFirstLocalManager({ username: 'Owner1', fullName: 'Sahil Owner', pin: '2468' }),
+        authMod.setupFirstLocalManager({ username: 'Owner2', fullName: 'Race Owner', pin: '9876' }),
+      ]);
+      const fulfilledSetupCount = raceResults.filter((r) => r.status === 'fulfilled').length;
+      const rejectedSetupCount = raceResults.filter((r) => r.status === 'rejected').length;
+      const totalAfterRace = (await dbMod.getLocalStaffList()).length;
+      const manager = raceResults.find((r) => r.status === 'fulfilled')?.value;
 
       // Raw DB row check: must contain PBKDF2 hash/salt & NO plaintext pin
       const rawManagerRow = await dbMod.db.localStaff.get(manager.id);
       const hasPlaintextPin = 'pin' in rawManagerRow || JSON.stringify(rawManagerRow).includes('2468');
 
-      // 2b. Duplicate initial setup rejected
+      // 2b. Duplicate initial setup + saveLocalStaffRecord({ isInitialSetup: true }) bypass rejected
       let dupInitRejected = false;
       try {
         await authMod.setupFirstLocalManager({ username: 'hacker', fullName: 'Hacker', pin: '1234' });
       } catch {
         dupInitRejected = true;
       }
+      let initialSetupBypassRejected = false;
+      try {
+        await dbMod.saveLocalStaffRecord(
+          { username: 'bypass', fullName: 'Bypass', role: 'MANAGER', pinSaltHex: 'aa', pinHashHex: 'bb' },
+          { isInitialSetup: true }
+        );
+      } catch {
+        initialSetupBypassRejected = true;
+      }
+
+      // 2c. Missing actor / forged actorRole / missing actorId denied by default
+      let missingActorDenied = false;
+      try {
+        await authMod.saveLocalStaffWithPin(
+          { username: 'noactor', fullName: 'No Actor', role: 'CASHIER', pin: '1122' },
+          {}
+        );
+      } catch {
+        missingActorDenied = true;
+      }
+      let forgedActorIdDenied = false;
+      try {
+        await authMod.saveLocalStaffWithPin(
+          { username: 'forged', fullName: 'Forged', role: 'CASHIER', pin: '1122' },
+          { actorRole: 'MANAGER', actorId: 99999 }
+        );
+      } catch {
+        forgedActorIdDenied = true;
+      }
 
       // 3a. Correct PIN login succeeds; 3b. Wrong PIN rejected
-      const okLogin = await authMod.authenticateLocalStaff({ username: 'owner1', pin: '2468' });
-      const badLogin = await authMod.authenticateLocalStaff({ username: 'owner1', pin: '9999' });
+      const okLogin = await authMod.authenticateLocalStaff({ username: manager.username, pin: '2468' });
+      const badLogin = await authMod.authenticateLocalStaff({ username: manager.username, pin: '9999' });
       const badUser = await authMod.authenticateLocalStaff({ username: 'missing', pin: '2468' });
 
       // 5a. Cashier CANNOT create staff
@@ -303,7 +336,7 @@ async function runPhase6BTests() {
       try {
         await authMod.saveLocalStaffWithPin(
           { username: 'cashier2', fullName: 'Cashier Two', role: 'CASHIER', pin: '1122' },
-          { actorRole: 'CASHIER' }
+          { actorRole: 'CASHIER', actorId: manager.id }
         );
       } catch {
         cashierBlockedStaff = true;
@@ -369,9 +402,13 @@ async function runPhase6BTests() {
       return {
         managerRole: manager.role,
         managerUsername: manager.username,
+        raceAtomicOk: fulfilledSetupCount === 1 && rejectedSetupCount === 1 && totalAfterRace === 1,
         hasSaltAndHash: Boolean(rawManagerRow.pinSaltHex && rawManagerRow.pinHashHex),
         hasPlaintextPin,
         dupInitRejected,
+        initialSetupBypassRejected,
+        missingActorDenied,
+        forgedActorIdDenied,
         okLoginAuth: okLogin.authenticated,
         badLoginRejected: !badLogin.authenticated,
         badUserRejected: !badUser.authenticated,
@@ -390,8 +427,10 @@ async function runPhase6BTests() {
     `);
 
     assert(authResult.managerRole === 'MANAGER' && authResult.managerUsername === 'owner1', 'First-time local Manager initialized & username normalized');
+    assert(authResult.raceAtomicOk, 'Concurrent setupFirstLocalManager calls create strictly 1 Manager atomically');
     assert(authResult.hasSaltAndHash && !authResult.hasPlaintextPin, 'PBKDF2 salt/hash persisted; plaintext PIN is NEVER stored');
-    assert(authResult.dupInitRejected, 'Duplicate initial setup blocked once localStaff is initialized');
+    assert(authResult.dupInitRejected && authResult.initialSetupBypassRejected, 'Duplicate initial setup & isInitialSetup bypass blocked once localStaff is initialized');
+    assert(authResult.missingActorDenied && authResult.forgedActorIdDenied, 'Missing actorRole/actorId or unknown actorId denied by default at data layer');
     assert(authResult.okLoginAuth && authResult.badLoginRejected && authResult.badUserRejected, 'PIN auth accepts valid PIN and rejects wrong PIN/username');
     assert(authResult.cashierBlockedStaff, 'Cashier role rejected from creating staff accounts');
     assert(authResult.cashierLoginOk && authResult.oldPinRejectedAfterReset && authResult.newPinOkAfterReset, 'Manager creates Cashier and PBKDF2 PIN reset invalidates old PIN');
@@ -415,18 +454,26 @@ async function runPhase6BTests() {
 
       // 6a. Default settings have no fake address/phone/gstin and GST disabled
       const defSettings = await dbMod.getLocalRestaurantSettings();
+      const mgr = (await dbMod.getLocalStaffList()).find((s) => s.role === 'MANAGER' && s.active);
+      const mgrOpts = { actorRole: 'MANAGER', actorId: mgr.id };
 
-      // 6b. Cashier blocked from saving settings & bad GSTIN rejected
+      // 6b. Missing actor / Cashier blocked from saving settings & bad GSTIN rejected
+      let missingActorSettingsBlocked = false;
+      try {
+        await dbMod.saveLocalRestaurantSettings({ restaurantName: 'Anon' }, {});
+      } catch {
+        missingActorSettingsBlocked = true;
+      }
       let cashierBlockedSettings = false;
       try {
-        await dbMod.saveLocalRestaurantSettings({ restaurantName: 'X' }, { actorRole: 'CASHIER' });
+        await dbMod.saveLocalRestaurantSettings({ restaurantName: 'X' }, { actorRole: 'CASHIER', actorId: mgr.id });
       } catch {
         cashierBlockedSettings = true;
       }
 
       let badGstinRejected = false;
       try {
-        await dbMod.saveLocalRestaurantSettings({ gstEnabled: true, gstin: 'BAD123' }, { actorRole: 'MANAGER' });
+        await dbMod.saveLocalRestaurantSettings({ gstEnabled: true, gstin: 'BAD123' }, mgrOpts);
       } catch {
         badGstinRejected = true;
       }
@@ -442,45 +489,51 @@ async function runPhase6BTests() {
           sgstRate: 2.5,
           footerText: 'Thank you!',
         },
-        { actorRole: 'MANAGER' }
+        mgrOpts
       );
 
       // 7. Empty catalog should stay empty (zero auto-seeded menuData.js items)
       const emptyCat = await dbMod.getLocalCatalog();
 
-      // Cashier blocked from category/item management
+      // Cashier & missing-actor blocked from category/item management
       let cashierBlockedCatalog = false;
       try {
-        await dbMod.saveLocalCategory({ name: 'Beverages' }, { actorRole: 'CASHIER' });
+        await dbMod.saveLocalCategory({ name: 'Beverages' }, { actorRole: 'CASHIER', actorId: mgr.id });
       } catch {
         cashierBlockedCatalog = true;
       }
+      let missingActorCatalogBlocked = false;
+      try {
+        await dbMod.saveLocalCategory({ name: 'AnonCat' });
+      } catch {
+        missingActorCatalogBlocked = true;
+      }
 
-      const cat = await dbMod.saveLocalCategory({ name: 'Snacks', hindiName: 'स्नैक्स', displayOrder: 1 }, { actorRole: 'MANAGER' });
+      const cat = await dbMod.saveLocalCategory({ name: 'Snacks', hindiName: 'स्नैक्स', displayOrder: 1 }, mgrOpts);
       const item = await dbMod.saveLocalMenuItem(
         { name: 'Masala Maggi', categoryId: cat.id, price: 65.5, veg: true },
-        { actorRole: 'MANAGER' }
+        mgrOpts
       );
 
       // Category delete blocked while item exists
       let nonEmptyCatDeleteBlocked = false;
       try {
-        await dbMod.deleteLocalCategory(cat.id, { actorRole: 'MANAGER' });
+        await dbMod.deleteLocalCategory(cat.id, mgrOpts);
       } catch {
         nonEmptyCatDeleteBlocked = true;
       }
 
       // Toggle 86 & update item price — verify historical bill #1 ("Kulhad Chai", 7100 paise) stays untouched
-      const toggled = await dbMod.toggleLocalMenuItemAvailability(item.id, false, { actorRole: 'MANAGER' });
+      const toggled = await dbMod.toggleLocalMenuItemAvailability(item.id, false, mgrOpts);
       const updatedItem = await dbMod.saveLocalMenuItem(
         { id: item.id, name: 'Masala Maggi', categoryId: cat.id, pricePaise: 7500, veg: true, available: true },
-        { actorRole: 'MANAGER' }
+        mgrOpts
       );
       const histBill = await dbMod.db.localBills.where('billNumber').equals('TSS-20261211-0001').first();
 
       // Delete item then delete empty category
-      await dbMod.deleteLocalMenuItem(item.id, { actorRole: 'MANAGER' });
-      await dbMod.deleteLocalCategory(cat.id, { actorRole: 'MANAGER' });
+      await dbMod.deleteLocalMenuItem(item.id, mgrOpts);
+      await dbMod.deleteLocalCategory(cat.id, mgrOpts);
       const afterCleanCat = await dbMod.getLocalCatalog();
 
       // 8. Customer CRUD + duplicate phone rejection
@@ -499,10 +552,12 @@ async function runPhase6BTests() {
       return {
         defaultBlankFields: defSettings.address === '' && defSettings.phone === '' && defSettings.gstin === '' && defSettings.gstEnabled === false,
         cashierBlockedSettings,
+        missingActorSettingsBlocked,
         badGstinRejected,
         gstinUpper: savedSettings.gstin === '27AABCU9603R1ZM',
         emptyCatalogBeforeAdd: emptyCat.isEmpty && emptyCat.menuItems.length === 0,
         cashierBlockedCatalog,
+        missingActorCatalogBlocked,
         itemPaiseExact: item.pricePaise === 6550 && item.price === 65.5,
         nonEmptyCatDeleteBlocked,
         toggledFalse: toggled.available === false,
@@ -518,7 +573,7 @@ async function runPhase6BTests() {
     `);
 
     assert(crudResult.defaultBlankFields && crudResult.badGstinRejected && crudResult.gstinUpper, 'Settings CRUD validates GSTIN (15 uppercase chars), preserves empty business defaults');
-    assert(crudResult.cashierBlockedSettings && crudResult.cashierBlockedCatalog, 'Cashier blocked from mutating Store Settings or Menu/Categories');
+    assert(crudResult.cashierBlockedSettings && crudResult.missingActorSettingsBlocked && crudResult.cashierBlockedCatalog && crudResult.missingActorCatalogBlocked, 'Cashier & missing-actor calls blocked from mutating Store Settings or Menu/Categories');
     assert(crudResult.emptyCatalogBeforeAdd, 'No fake/sample items auto-seeded from menuData.js when IndexedDB catalog is empty');
     assert(crudResult.itemPaiseExact && crudResult.updatedItemPaise && crudResult.toggledFalse, 'Menu CRUD enforces integer paise & 86 availability toggle');
     assert(crudResult.nonEmptyCatDeleteBlocked && crudResult.catalogEmptyAfterDelete, 'Category delete blocked while non-empty, allowed once empty');
@@ -592,9 +647,10 @@ async function runPhase6BTests() {
     await cdp.evalAsync(`
       const dbMod = await import('/src/db/posDatabase.js');
       const authMod = await import('/src/utils/offlineAuth.js');
+      const boss = (await dbMod.getLocalStaffList()).find(s => s.role === 'MANAGER');
       await authMod.saveLocalStaffWithPin(
         { username: 'cashierui', fullName: 'UI Cashier', role: 'CASHIER', pin: '2222' },
-        { actorRole: 'MANAGER' }
+        { actorRole: 'MANAGER', actorId: boss.id }
       );
       const logoutBtn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Logout'));
       logoutBtn.click();

@@ -1,20 +1,27 @@
 /**
- * USB Backup & Restore Utility for Station Stories POS PWA
- * 
+ * Full Local USB / Folder Backup & Restore Utility (Phase 6E)
+ *
  * Features:
- * 1. JSON export with SHA-256 integrity checksum.
- * 2. File System Access API (showDirectoryPicker) for direct USB stick / local folder backup.
- * 3. Fallback file download (backup-TSS-{timestamp}.json) for standard browsers.
- * 4. SHA-256 integrity validation and safe restore into Dexie IndexedDB.
+ * 1. Versioned JSON export (formatVersion 2.0.0) covering bills, items, events, archive, staff hashes, catalog, customers & settings.
+ * 2. SHA-256 integrity checksum verification independent of filename.
+ * 3. Feature-detected File System Access API (showDirectoryPicker) with <a download> fallback.
+ * 4. Read-only pre-restore verification & conflict preview before atomic merge restore.
  */
 
-import { posDb, exportBackupPayload, importBackupPayload, CURRENT_SCHEMA_VERSION } from '../db/posDatabase.js';
+import {
+  posDb,
+  exportBackupPayload,
+  importBackupPayload,
+  previewBackupMerge,
+  CURRENT_SCHEMA_VERSION,
+  formatIstDate,
+} from '../db/posDatabase.js';
 import { buf2hex } from './offlineAuth.js';
 
+export const BACKUP_FORMAT_VERSION = '2.0.0';
+
 /**
- * Computes SHA-256 hash of a string using Web Crypto
- * @param {string} str 
- * @returns {Promise<string>} Hex-encoded SHA-256 hash
+ * Computes SHA-256 hash of a string using Web Crypto.
  */
 export async function computeSha256(str) {
   const enc = new TextEncoder();
@@ -24,61 +31,79 @@ export async function computeSha256(str) {
 }
 
 /**
- * Generates an encrypted/integrity-protected JSON backup of all offline bills and sync state
- * @returns {Promise<{backupJson: string, filename: string, meta: Object}>}
+ * Generates an integrity-protected full POS backup JSON package.
+ * Plaintext PINs & temporary session tokens are strictly excluded.
  */
 export async function createBackupPackage() {
   const payload = await exportBackupPayload();
   const device = await posDb.deviceRegistration.toCollection().first();
-  const deviceId = device?.deviceId || 'UNKNOWN_DEV';
-  const timestamp = new Date().toISOString();
+  const deviceId = device?.deviceId || 'LOCAL_COUNTER';
+  const nowMs = Date.now();
+  const timestamp = new Date(nowMs).toISOString();
+  const exportDateIst = formatIstDate(nowMs);
 
-  // Canonicalize the data portion for reliable hashing
   const dataString = JSON.stringify(payload);
   const sha256 = await computeSha256(dataString);
 
+  const recordCounts = {
+    localBills: payload.localBills?.length || 0,
+    localBillItems: payload.localBillItems?.length || 0,
+    billEvents: payload.billEvents?.length || 0,
+    archivedBills: payload.archivedBills?.length || 0,
+    archivedBillItems: payload.archivedBillItems?.length || 0,
+    categories: payload.categories?.length || 0,
+    menuItems: payload.menuItems?.length || 0,
+    customers: payload.customers?.length || 0,
+    localStaff: payload.localStaff?.length || 0,
+    billSequences: payload.billSequences?.length || 0,
+  };
+
   const backupObject = {
     app: 'The Station Stories POS',
-    formatVersion: '1.0.0',
+    appVersion: '1.0.0',
+    formatVersion: BACKUP_FORMAT_VERSION,
     schemaVersion: CURRENT_SCHEMA_VERSION,
     exportTimestamp: timestamp,
-    deviceId: deviceId,
+    exportDateIst,
+    deviceId,
     deviceName: device?.deviceName || 'Station Stories Counter POS',
-    totalBills: payload.localBills?.length || 0,
+    recordCounts,
+    totalBills: recordCounts.localBills + recordCounts.archivedBills,
     totalSyncQueue: payload.syncQueue?.length || 0,
     data: payload,
-    sha256: sha256,
+    sha256,
   };
 
   const backupJson = JSON.stringify(backupObject, null, 2);
+  const sizeBytes = new TextEncoder().encode(backupJson).length;
   const safeDate = timestamp.replace(/[:.]/g, '-');
-  const filename = `TSS-POS-BACKUP-${deviceId.slice(-6)}-${safeDate}.json`;
+  const filename = `TSS-POS-BACKUP-${exportDateIst}-${safeDate}.json`;
 
   const meta = {
     timestamp,
+    exportDateIst,
     deviceId,
     filename,
-    recordCount: (payload.localBills?.length || 0) + (payload.syncQueue?.length || 0),
+    sizeBytes,
+    recordCount: Object.values(recordCounts).reduce((a, b) => a + b, 0),
     checksum: sha256,
     status: 'CREATED',
+    createdAt: nowMs,
   };
 
-  // Record into backupMetadata store
   await posDb.backupMetadata.add(meta);
 
-  return { backupJson, filename, meta };
+  return { backupObject, backupJson, filename, meta, sizeBytes };
 }
 
 /**
- * Writes backup directly to USB drive or local directory if File System Access API is supported,
- * otherwise triggers browser file download.
- * @returns {Promise<{success: boolean, pathOrFilename: string, usedFileSystemApi: boolean}>}
+ * Writes backup directly to USB drive / selected folder if File System Access API is supported,
+ * otherwise falls back cleanly to browser file download.
  */
 export async function performBackupToStorage() {
-  const { backupJson, filename, meta } = await createBackupPackage();
+  const { backupJson, filename, meta, sizeBytes } = await createBackupPackage();
 
-  // 1. Try File System Access API (showDirectoryPicker)
-  if (typeof window.showDirectoryPicker === 'function') {
+  if (typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function') {
     try {
       const dirHandle = await window.showDirectoryPicker({
         id: 'tss-pos-usb-backup',
@@ -95,18 +120,17 @@ export async function performBackupToStorage() {
         success: true,
         pathOrFilename: `${dirHandle.name}/${filename}`,
         usedFileSystemApi: true,
+        sizeBytes,
         meta,
       };
     } catch (err) {
       if (err.name === 'AbortError') {
-        throw new Error('Backup directory selection was cancelled by user');
+        throw new Error('Backup directory selection was cancelled by user.');
       }
-      console.warn('File System Access API failed, falling back to download:', err);
-      // Fall through to download fallback
+      console.warn('File System Access API unavailable/denied, falling back to download:', err);
     }
   }
 
-  // 2. Download Fallback
   const blob = new Blob([backupJson], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -121,48 +145,87 @@ export async function performBackupToStorage() {
     success: true,
     pathOrFilename: filename,
     usedFileSystemApi: false,
+    sizeBytes,
     meta,
   };
 }
 
 /**
- * Validates backup JSON content, checks SHA-256 integrity, and restores records into Dexie
- * @param {string} backupJsonString 
- * @returns {Promise<{success: boolean, message: string, recordCounts: Object}>}
+ * Strictly validates JSON structure, SHA-256 digest, and schemaVersion compatibility.
+ * Never trusts filename; fails safely on tampered or unsupported backup packages.
  */
-export async function restoreBackupFromContent(backupJsonString) {
+export async function verifyAndParseBackup(backupJsonString) {
+  if (!backupJsonString || typeof backupJsonString !== 'string') {
+    throw new Error('Backup content is empty.');
+  }
+
   let backupObject;
   try {
     backupObject = JSON.parse(backupJsonString);
-  } catch (err) {
-    throw new Error('Invalid JSON format: file could not be parsed');
+  } catch {
+    throw new Error('Invalid JSON format: file could not be parsed.');
   }
 
-  // Schema validation
-  if (!backupObject.formatVersion || !backupObject.data || !backupObject.sha256) {
-    throw new Error('Corrupted or invalid backup file structure');
+  if (!backupObject || !backupObject.formatVersion || !backupObject.data || !backupObject.sha256) {
+    throw new Error('Corrupted or unrecognized backup structure (missing formatVersion, data, or sha256).');
   }
 
-  // SHA-256 Checksum validation
-  const canonicalDataString = JSON.stringify(backupObject.data);
-  const computedHash = await computeSha256(canonicalDataString);
-
-  if (computedHash.toLowerCase() !== backupObject.sha256.toLowerCase()) {
+  const schemaVer = Number(backupObject.schemaVersion ?? backupObject.data?.schemaVersion ?? 1);
+  if (!Number.isFinite(schemaVer) || schemaVer < 1) {
+    throw new Error(`Invalid backup schemaVersion: ${backupObject.schemaVersion}`);
+  }
+  if (schemaVer > CURRENT_SCHEMA_VERSION) {
     throw new Error(
-      `Backup integrity check failed!\nFile checksum: ${backupObject.sha256}\nComputed checksum: ${computedHash}\nThe file may have been modified or corrupted.`
+      `Unsupported backup schema v${schemaVer}. This terminal only supports backups up to v${CURRENT_SCHEMA_VERSION}.`
     );
   }
 
-  // Perform restoration into IndexedDB
-  const counts = await importBackupPayload(backupObject.data);
+  const canonicalDataString = JSON.stringify(backupObject.data);
+  const computedHash = await computeSha256(canonicalDataString);
 
-  // Record restore in metadata
+  if (computedHash.toLowerCase() !== String(backupObject.sha256).toLowerCase()) {
+    throw new Error(
+      `Backup checksum mismatch! File SHA-256 (${backupObject.sha256}) does not match computed SHA-256 (${computedHash}).`
+    );
+  }
+
+  return { backupObject, schemaVersion: schemaVer, computedHash };
+}
+
+/**
+ * Verifies backup integrity & generates a merge conflict preview WITHOUT writing to IndexedDB.
+ */
+export async function previewBackupFromContent(backupJsonString) {
+  const { backupObject, schemaVersion, computedHash } = await verifyAndParseBackup(backupJsonString);
+  const preview = await previewBackupMerge(backupObject.data);
+  return {
+    valid: true,
+    schemaVersion,
+    formatVersion: backupObject.formatVersion,
+    exportTimestamp: backupObject.exportTimestamp,
+    exportDateIst: backupObject.exportDateIst || null,
+    sha256: computedHash,
+    recordCounts: backupObject.recordCounts || null,
+    preview,
+  };
+}
+
+/**
+ * Verifies checksum, schema & permissions, then restores records transactionally without wiping existing data.
+ */
+export async function restoreBackupFromContent(backupJsonString, options = {}) {
+  const { backupObject } = await verifyAndParseBackup(backupJsonString);
+
+  const counts = await importBackupPayload(backupObject.data, options);
+
   await posDb.backupMetadata.add({
     timestamp: new Date().toISOString(),
-    filename: `RESTORE-${backupObject.exportTimestamp}`,
+    exportDateIst: formatIstDate(),
+    filename: `RESTORE-${backupObject.exportTimestamp || Date.now()}`,
     checksum: backupObject.sha256,
     status: 'RESTORED',
     restoredCounts: counts,
+    createdAt: Date.now(),
   });
 
   const skippedText = counts.skippedBills > 0
@@ -171,7 +234,7 @@ export async function restoreBackupFromContent(backupJsonString) {
 
   return {
     success: true,
-    message: `Restored ${counts.bills} bills and ${counts.queueItems} sync queue records from backup dated ${backupObject.exportTimestamp}${skippedText}`,
+    message: `Restored ${counts.bills} active bill(s), ${counts.archivedBills || 0} archived bill(s), ${counts.staff || 0} staff, and ${counts.customers || 0} customer(s)${skippedText}`,
     recordCounts: counts,
     backupMeta: backupObject,
   };

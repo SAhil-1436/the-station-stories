@@ -32,6 +32,9 @@ import {
   Users,
   Settings,
   UtensilsCrossed,
+  History,
+  Tag,
+  BarChart3,
 } from 'lucide-react';
 import { usePosAuth } from '../../contexts/PosAuthContext';
 import PosReceiptPreviewModal from '../../components/pos/PosReceiptPreviewModal';
@@ -43,14 +46,22 @@ import PosSyncCenterModal from '../../components/pos/PosSyncCenterModal';
 import PosBackupRestoreModal from '../../components/pos/PosBackupRestoreModal';
 import PosIdleLockModal from '../../components/pos/PosIdleLockModal';
 import PosManagementModal from '../../components/pos/PosManagementModal';
-import { getAmbiguousMarker } from '../../utils/submissionLifecycle';
+import PosBillHistoryModal from '../../components/pos/PosBillHistoryModal';
+import PosReportsModal from '../../components/pos/PosReportsModal';
+import PosPrinterSettingsModal from '../../components/pos/PosPrinterSettingsModal';
+import { printEscPosReceipt } from '../../utils/escposPrinter';
+import { downloadReceiptPdf } from '../../utils/receiptPdfGenerator';
 import {
   getLocalCatalog,
   lookupLocalCustomerByPhone,
   getSyncStats,
   DEFAULT_LOCAL_SETTINGS,
   getLocalRestaurantSettings,
+  getLocalPrinterSettings,
+  buildReceiptPayloadFromBill,
   calculateOrderTotals,
+  validateDiscountInput,
+  CASHIER_MAX_DISCOUNT_PERCENT,
   toPaise,
   paiseToRupees,
   requestPersistentStorage,
@@ -119,6 +130,14 @@ export default function PosPage() {
   const [isIdleLocked, setIsIdleLocked] = useState(false);
   const [isManagementOpen, setIsManagementOpen] = useState(false);
   const [managementTab, setManagementTab] = useState('menu');
+  const [isBillHistoryOpen, setIsBillHistoryOpen] = useState(false);
+  const [isReportsOpen, setIsReportsOpen] = useState(false);
+  const [isPrinterModalOpen, setIsPrinterModalOpen] = useState(false);
+  const [printerNotice, setPrinterNotice] = useState(null);
+
+  // Permitted Order Discount State (Phase 6C)
+  const [discountType, setDiscountType] = useState('NONE'); // 'NONE' | 'FIXED' | 'PERCENT'
+  const [discountValue, setDiscountValue] = useState('');
 
   // Phase 6A Data Layer Foundation State
   const [storageStatus, setStorageStatus] = useState({ supported: true, persisted: null, status: 'checking' });
@@ -129,24 +148,7 @@ export default function PosPage() {
   // Authoritative Completed Bill Details
   const [finalizedBill, setFinalizedBill] = useState(null);
   const [previewedTotalAtCheckout, setPreviewedTotalAtCheckout] = useState(0);
-  const [receiptBillId, setReceiptBillId] = useState(null); // Non-null = authoritative; null = draft preview
-
-  // Ambiguous Submission Lockout State
-  const [ambiguousMarker, setAmbiguousMarker] = useState(() => getAmbiguousMarker());
-
-  // Check ambiguous marker on mount
-  useEffect(() => {
-    const marker = getAmbiguousMarker();
-    setAmbiguousMarker(marker);
-    if (marker) {
-      setIsCheckoutModalOpen(true);
-    }
-  }, []);
-
-  // Update ambiguous marker when checkout modal state toggles
-  useEffect(() => {
-    setAmbiguousMarker(getAmbiguousMarker());
-  }, [isCheckoutModalOpen]);
+  const [receiptBillId, setReceiptBillId] = useState(null); // Non-null = finalized; null = draft preview
 
   // Connectivity monitor & local queue counter (NO automatic backend sync or device lease required in Phase 6B)
   useEffect(() => {
@@ -306,11 +308,32 @@ export default function PosPage() {
   // 3. Integer Paise Arithmetic for Financial Integrity (Single Source of Truth)
   const financialTotals = useMemo(() => {
     const gstEnabled = Boolean(localSettings.gstEnabled);
-    const configuredTaxRate = Number(localSettings.cgstRate || 0) + Number(localSettings.sgstRate || 0);
+    const cgstRate = Number(localSettings.cgstRate || 0);
+    const sgstRate = Number(localSettings.sgstRate || 0);
+    const configuredTaxRate = cgstRate + sgstRate;
+
+    const baseComputed = calculateOrderTotals(cart, { discountPaise: 0, gstEnabled: false });
+
+    let discountPaise = 0;
+    let discountError = null;
+    try {
+      const validated = validateDiscountInput({
+        subtotalPaise: baseComputed.subtotalPaise,
+        discountType,
+        discountValue,
+        actorRole: staff?.role || 'CASHIER',
+      });
+      discountPaise = validated.discountPaise;
+    } catch (err) {
+      discountError = err.message;
+    }
+
     const computed = calculateOrderTotals(cart, {
-      discountPaise: 0,
+      discountPaise,
       gstEnabled,
       taxRatePercent: configuredTaxRate,
+      cgstRate,
+      sgstRate,
     });
 
     return {
@@ -318,6 +341,9 @@ export default function PosPage() {
       subtotal: computed.subtotal,
       discountPaise: computed.discountPaise,
       discount: computed.discountAmount,
+      discountError,
+      cgstRate: computed.cgstRate,
+      sgstRate: computed.sgstRate,
       taxPaise: computed.taxPaise,
       tax: computed.totalTax,
       taxRate: computed.taxRate,
@@ -325,7 +351,7 @@ export default function PosPage() {
       payableTotal: computed.grandTotal,
       totalItemUnits: computed.totalItemUnits,
     };
-  }, [cart, localSettings]);
+  }, [cart, localSettings, discountType, discountValue, staff?.role]);
 
   // Check if any items in cart are currently marked unavailable (86)
   const unavailableCartItems = useMemo(() => {
@@ -366,6 +392,8 @@ export default function PosPage() {
           ...prevCart,
           {
             id: item.id,
+            categoryId: item.categoryId ?? null,
+            categoryName: item.categoryName ?? null,
             name: item.name,
             hindiName: item.hindiName,
             unitPricePaise,
@@ -411,6 +439,8 @@ export default function PosPage() {
   const handleClearCart = () => {
     setCart([]);
     setSelectedCartItemId(null);
+    setDiscountType('NONE');
+    setDiscountValue('');
     setIsClearModalOpen(false);
     clearDraftOrder().catch(() => {});
   };
@@ -442,38 +472,36 @@ export default function PosPage() {
     }
   };
 
-  // 6. Checkout & Settlement Flow (Phase 5.2 & Phase 5.3)
+  // 6. Checkout & Settlement Flow (Phase 6C Local-Authoritative)
   const handleOpenCheckout = () => {
-    if (getAmbiguousMarker()) {
-      setIsCheckoutModalOpen(true);
-      return;
-    }
     if (cart.length === 0) return;
     if (unavailableCartItems.length > 0) return;
+    if (financialTotals.discountError) return;
     setIsCheckoutModalOpen(true);
   };
 
-  // Callback when authoritative bill creation succeeds
+  // Callback when local bill creation transaction succeeds
   const handleBillSuccess = (createdBill) => {
     setFinalizedBill(createdBill);
     setPreviewedTotalAtCheckout(financialTotals.payableTotal);
     setIsCheckoutModalOpen(false);
     setIsBillSuccessModalOpen(true);
-    clearDraftOrder().catch(() => {});
-    // Note: Do NOT clear cart state yet! Cart UI is cleared only on deliberate "Start New Order" action.
-  };
-
-  // Start new order (deliberate user action)
-  const handleStartNewOrder = () => {
-    setIsBillSuccessModalOpen(false);
-    setFinalizedBill(null);
-    setReceiptBillId(null);
+    // Clear active cart & order inputs ONLY after transaction succeeded
     setCart([]);
     setSelectedCartItemId(null);
+    setDiscountType('NONE');
+    setDiscountValue('');
     setCabinTableRef('');
     setCustomerPhone('');
     setCustomerName('');
     setCustomerFound(null);
+  };
+
+  // Dismiss bill success view & begin next order
+  const handleStartNewOrder = () => {
+    setIsBillSuccessModalOpen(false);
+    setFinalizedBill(null);
+    setReceiptBillId(null);
     clearDraftOrder().catch(() => {});
   };
 
@@ -491,6 +519,42 @@ export default function PosPage() {
     setReceiptBillId(null);
     setIsReceiptModalOpen(true);
   };
+
+  // Print Receipt via ESC/POS USB/Serial or fallback cleanly to 58mm PDF (never mutates/duplicates bill)
+  const handleThermalPrint = useCallback(async (billOrReceipt) => {
+    try {
+      const printerCfg = await getLocalPrinterSettings();
+      const payload = billOrReceipt?.items && billOrReceipt?.restaurantName !== undefined
+        ? billOrReceipt
+        : buildReceiptPayloadFromBill(billOrReceipt, localSettings);
+
+      const res = await printEscPosReceipt(payload, {
+        config: printerCfg,
+        allowPromptOnPrint: true,
+        autoPdfFallback: true,
+        downloadPdfFallback: (r) => downloadReceiptPdf(r, { width: printerCfg.paperWidth || '58mm' }),
+      });
+
+      if (res.printed) {
+        setPrinterNotice({
+          type: 'success',
+          message: `Printed ${payload.billNumber} to ${res.printerLabel || res.transport} (${res.bytesLength} bytes).`,
+        });
+      } else {
+        setPrinterNotice({
+          type: 'warning',
+          message: res.message || res.error || 'Thermal printer unavailable — saved 58mm PDF receipt instead.',
+        });
+      }
+      return res;
+    } catch (err) {
+      setPrinterNotice({
+        type: 'warning',
+        message: err?.message || 'Thermal print failed cleanly without affecting saved bill.',
+      });
+      return { printed: false, error: err?.message };
+    }
+  }, [localSettings]);
 
   // 7. Global Keyboard Shortcuts Listener
   useEffect(() => {
@@ -516,10 +580,19 @@ export default function PosPage() {
           return;
         }
         if (isCheckoutModalOpen) {
-          if (getAmbiguousMarker()) {
-            return; // STRICT LOCKOUT: Counter is locked pending manager reconciliation
-          }
           setIsCheckoutModalOpen(false);
+          return;
+        }
+        if (isBillHistoryOpen) {
+          setIsBillHistoryOpen(false);
+          return;
+        }
+        if (isReportsOpen) {
+          setIsReportsOpen(false);
+          return;
+        }
+        if (isPrinterModalOpen) {
+          setIsPrinterModalOpen(false);
           return;
         }
         if (isShortcutsModalOpen) {
@@ -676,6 +749,17 @@ export default function PosPage() {
             </span>
           )}
 
+          {/* Local Bill History Trigger (Phase 6C) */}
+          <button
+            type="button"
+            onClick={() => setIsBillHistoryOpen(true)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-plum-royal bg-lavender-50 hover:bg-lavender-100 transition-colors text-[11px] font-semibold border border-lavender-200 cursor-pointer"
+            title="Search & View Bill History, Verify Payments, Cancel / Refund"
+          >
+            <History className="w-3.5 h-3.5 text-gold" />
+            <span>Bill History</span>
+          </button>
+
           {/* Local Customers Directory (Manager & Cashier) */}
           <button
             type="button"
@@ -721,6 +805,16 @@ export default function PosPage() {
 
               <button
                 type="button"
+                onClick={() => setIsReportsOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-plum-royal bg-lavender-50 hover:bg-lavender-100 transition-colors text-[11px] font-semibold border border-lavender-200 cursor-pointer"
+                title="Sales Reports & 1-Year Bill Archive (Manager Only)"
+              >
+                <BarChart3 className="w-3.5 h-3.5 text-gold" />
+                <span>Reports & Archive</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   setManagementTab('settings');
                   setIsManagementOpen(true);
@@ -733,6 +827,17 @@ export default function PosPage() {
               </button>
             </>
           )}
+
+          {/* USB Thermal Printer Settings */}
+          <button
+            type="button"
+            onClick={() => setIsPrinterModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-body-muted hover:text-plum-royal hover:bg-lavender-50 transition-colors text-[11px] font-medium border border-lavender-200 cursor-pointer"
+            title="USB / Serial ESC/POS Thermal Printer & Paper Settings"
+          >
+            <Printer className="w-3.5 h-3.5 text-gold" />
+            <span>Printer</span>
+          </button>
 
           {/* USB Backup / Restore Trigger */}
           <button
@@ -757,6 +862,28 @@ export default function PosPage() {
           </button>
         </div>
       </div>
+
+      {/* Thermal Print Status / Fallback Notice */}
+      {printerNotice && (
+        <div className={`mb-2.5 px-3.5 py-2 rounded-2xl border flex items-center justify-between gap-3 text-xs shadow-xs shrink-0 ${
+          printerNotice.type === 'success'
+            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+            : 'bg-amber-50 border-amber-200 text-amber-900'
+        }`}>
+          <div className="flex items-center gap-2 font-medium">
+            <Printer className="w-4 h-4 shrink-0" />
+            <span>{printerNotice.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPrinterNotice(null)}
+            className="p-1 rounded-lg hover:bg-black/5"
+            aria-label="Dismiss printer notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Draft Cart Revalidation Notice (if restored cart adjusted against updated catalog) */}
       {draftChangeNotice && draftChangeNotice.hasChanges && (
@@ -792,31 +919,7 @@ export default function PosPage() {
         </div>
       )}
 
-      {/* Ambiguous Submission Warning & Counter Lockout Banner */}
-      {ambiguousMarker && (
-        <div className="mb-2.5 p-3 rounded-2xl bg-amber-50 border-2 border-amber-300 text-amber-950 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-sm shrink-0">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-amber-100 border border-amber-200 text-amber-800 flex items-center justify-center shrink-0">
-              <ShieldAlert className="w-4 h-4 text-amber-700" />
-            </div>
-            <div>
-              <div className="font-bold text-xs text-amber-950">
-                Counter Lockout: Ambiguous Submission Pending Resolution
-              </div>
-              <div className="text-[11px] text-amber-800">
-                A bill submission on this counter encountered a network timeout or interruption. New orders cannot be placed until resolved.
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setIsCheckoutModalOpen(true)}
-            className="px-3.5 py-1.5 rounded-full bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs shrink-0 shadow-xs transition-colors"
-          >
-            Reconcile Submission
-          </button>
-        </div>
-      )}
+      {/* Draft Cart Revalidation Notice */}
 
       <div className="flex-1 flex flex-col lg:flex-row gap-3.5 min-h-0 overflow-hidden">
       {/* ==================================================================== */}
@@ -1385,13 +1488,63 @@ export default function PosPage() {
 
         {/* Financial Summary & Bottom Settlement Action */}
         <div className="p-3.5 border-t border-lavender-200 bg-lavender-50/60 space-y-2.5 shrink-0">
-          <div className="space-y-1 text-xs">
+          <div className="space-y-1.5 text-xs">
             <div className="flex justify-between text-body-muted">
               <span>Subtotal ({financialTotals.totalItemUnits} items)</span>
               <span className="font-mono font-semibold text-body">
                 {formatINR(financialTotals.subtotal)}
               </span>
             </div>
+
+            {/* Permitted Order Discount Selector */}
+            <div className="p-2 rounded-xl bg-white border border-lavender-200 space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1 font-semibold text-[11px] text-plum-royal">
+                  <Tag className="w-3 h-3 text-gold" />
+                  <span>Discount</span>
+                  {!isManager && (
+                    <span className="text-[9px] text-body-muted font-normal">(Max {CASHIER_MAX_DISCOUNT_PERCENT}%)</span>
+                  )}
+                </span>
+                <div className="flex items-center gap-1">
+                  <select
+                    value={discountType}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setDiscountType(next);
+                      if (next === 'NONE') setDiscountValue('');
+                    }}
+                    className="px-1.5 py-0.5 rounded-lg border border-lavender-200 bg-lavender-50 text-[11px] text-plum-royal font-semibold"
+                  >
+                    <option value="NONE">None</option>
+                    <option value="FIXED">₹ Off</option>
+                    <option value="PERCENT">% Off</option>
+                  </select>
+                  {discountType !== 'NONE' && (
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={discountValue}
+                      onChange={(e) => setDiscountValue(e.target.value)}
+                      placeholder={discountType === 'PERCENT' ? '%' : '₹'}
+                      className="w-16 px-2 py-0.5 rounded-lg border border-lavender-200 bg-white font-mono text-[11px] text-right"
+                    />
+                  )}
+                </div>
+              </div>
+              {financialTotals.discountError ? (
+                <div className="text-[10px] text-red-700 font-medium leading-tight">
+                  {financialTotals.discountError}
+                </div>
+              ) : financialTotals.discount > 0 ? (
+                <div className="flex justify-between text-[11px] text-emerald-700 font-semibold">
+                  <span>Applied Savings</span>
+                  <span className="font-mono">-{formatINR(financialTotals.discount)}</span>
+                </div>
+              ) : null}
+            </div>
+
             <div className="flex justify-between text-body-muted">
               <span className="flex items-center gap-1">
                 <span>Tax</span>
@@ -1400,10 +1553,6 @@ export default function PosPage() {
                 </span>
               </span>
               <span className="font-mono text-emerald-600 font-semibold">{formatINR(financialTotals.tax)}</span>
-            </div>
-            <div className="flex justify-between text-body-muted">
-              <span>Discount</span>
-              <span className="font-mono text-body">₹0.00</span>
             </div>
             <div className="flex justify-between items-baseline pt-2 border-t border-lavender-200 text-plum-royal">
               <span className="font-serif font-bold text-base">Payable Total</span>
@@ -1419,8 +1568,8 @@ export default function PosPage() {
               <button
                 type="button"
                 onClick={handleViewDraftReceipt}
-                className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-lavender-100 hover:bg-lavender-200 text-plum-royal font-semibold border border-lavender-200 transition-colors shadow-xs"
-                title="Preview ESC/POS Draft Receipt (Alt + P)"
+                className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-lavender-100 hover:bg-lavender-200 text-plum-royal font-semibold border border-lavender-200 transition-colors shadow-xs cursor-pointer"
+                title="Preview 58mm Draft Receipt (Alt + P)"
               >
                 <Printer className="w-3.5 h-3.5 text-gold" />
                 <span>Draft Receipt</span>
@@ -1429,7 +1578,7 @@ export default function PosPage() {
               <button
                 type="button"
                 onClick={() => setIsShortcutsModalOpen(true)}
-                className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-lavender-100 hover:bg-lavender-200 text-plum-royal font-semibold border border-lavender-200 transition-colors shadow-xs"
+                className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-lavender-100 hover:bg-lavender-200 text-plum-royal font-semibold border border-lavender-200 transition-colors shadow-xs cursor-pointer"
                 title="View Hotkeys (?)"
               >
                 <Info className="w-3.5 h-3.5 text-gold" />
@@ -1437,35 +1586,23 @@ export default function PosPage() {
               </button>
             </div>
 
-            {/* Settle & Finalize Bill Button (Phase 5.2 & 5.3) */}
+            {/* Settle & Finalize Bill Button */}
             <button
               type="button"
-              disabled={Boolean(ambiguousMarker) ? false : (cart.length === 0 || unavailableCartItems.length > 0)}
+              disabled={cart.length === 0 || unavailableCartItems.length > 0 || Boolean(financialTotals.discountError)}
               onClick={handleOpenCheckout}
               className={`w-full py-2.5 px-4 rounded-xl font-serif font-bold text-sm flex items-center justify-center gap-2 shadow-soft transition-all ${
-                ambiguousMarker
-                  ? 'bg-amber-600 hover:bg-amber-700 text-white cursor-pointer shadow-md'
-                  : cart.length > 0 && unavailableCartItems.length === 0
+                cart.length > 0 && unavailableCartItems.length === 0 && !financialTotals.discountError
                   ? 'bg-plum-royal hover:bg-plum-dark text-white cursor-pointer active:scale-[0.99]'
                   : 'bg-plum-royal/40 text-ivory/60 cursor-not-allowed shadow-none border border-plum-900/10'
               }`}
-              title={ambiguousMarker ? "Counter Locked - Resolve Ambiguous Submission" : "Proceed to Payment & Bill Generation (F4 / Alt + S)"}
+              title="Proceed to Payment & Bill Generation (F4 / Alt + S)"
             >
-              {ambiguousMarker ? (
-                <>
-                  <ShieldAlert className="w-4 h-4 text-white" />
-                  <span>Resolve Ambiguous Submission</span>
-                  <ArrowRight className="w-4 h-4 ml-1 text-white" />
-                </>
-              ) : (
-                <>
-                  <CreditCard className="w-4 h-4 text-gold" />
-                  <span>
-                    Proceed to Checkout ({formatINR(financialTotals.payableTotal)})
-                  </span>
-                  <ArrowRight className="w-4 h-4 ml-1 text-gold" />
-                </>
-              )}
+              <CreditCard className="w-4 h-4 text-gold" />
+              <span>
+                Proceed to Checkout ({formatINR(financialTotals.payableTotal)})
+              </span>
+              <ArrowRight className="w-4 h-4 ml-1 text-gold" />
             </button>
           </div>
         </div>
@@ -1488,7 +1625,7 @@ export default function PosPage() {
         confirmVariant="danger"
       />
 
-      {/* 2. Functional Checkout & Payment Settlement Modal (Phase 5.2 & Phase 5.4 Offline PWA) */}
+      {/* 2. Local-Authoritative Checkout & Settlement Modal (Phase 6C) */}
       <PosCheckoutModal
         isOpen={isCheckoutModalOpen}
         onClose={() => setIsCheckoutModalOpen(false)}
@@ -1498,20 +1635,23 @@ export default function PosPage() {
         customerName={customerName}
         customerPhone={customerPhone}
         subtotal={financialTotals.subtotal}
+        discountType={discountType}
+        discountValue={discountValue}
+        discount={financialTotals.discount}
         tax={financialTotals.tax}
         taxRate={financialTotals.taxRate}
         gstEnabled={Boolean(localSettings.gstEnabled)}
         payableTotal={financialTotals.payableTotal}
         onBillSuccess={handleBillSuccess}
-        isOffline={!isOnline}
       />
 
-      {/* 3. Completed Bill / Invoice Success Modal (Phase 5.2) */}
+      {/* 3. Completed Bill / Invoice Success Modal (Phase 6C) */}
       <PosBillSuccessModal
         isOpen={isBillSuccessModalOpen}
         bill={finalizedBill}
         previewedTotal={previewedTotalAtCheckout}
         onViewReceipt={handleViewAuthoritativeReceipt}
+        onThermalPrint={handleThermalPrint}
         onStartNewOrder={handleStartNewOrder}
       />
 
@@ -1524,6 +1664,7 @@ export default function PosPage() {
         }}
         billId={receiptBillId}
         localBill={finalizedBill}
+        onThermalPrint={handleThermalPrint}
         cart={cart}
         orderType={orderType}
         tableRef={cabinTableRef}
@@ -1548,10 +1689,14 @@ export default function PosPage() {
         onClose={() => setIsSyncModalOpen(false)}
       />
 
-      {/* 7. USB Backup & Restore Modal (Phase 5.4) */}
+      {/* 7. USB Backup & Restore Modal (Phase 6E) */}
       <PosBackupRestoreModal
         isOpen={isBackupModalOpen}
         onClose={() => setIsBackupModalOpen(false)}
+        onDataRestored={() => {
+          fetchCatalog();
+          getLocalRestaurantSettings().then(setLocalSettings).catch(() => {});
+        }}
       />
 
       {/* 8. 5-minute Inactivity Idle Lock Modal (Local Staff PIN) */}
@@ -1577,6 +1722,30 @@ export default function PosPage() {
           setCustomerName(cust.name || '');
           setCustomerFound(cust);
         }}
+      />
+
+      {/* 10. Local Bill History, Payment Verification, Cancel & Refund Modal (Phase 6C) */}
+      <PosBillHistoryModal
+        isOpen={isBillHistoryOpen}
+        onClose={() => setIsBillHistoryOpen(false)}
+        onOpenReceiptPreview={(bId, billObj) => {
+          setIsBillHistoryOpen(false);
+          handleViewAuthoritativeReceipt(bId, billObj);
+        }}
+        onThermalPrint={handleThermalPrint}
+      />
+
+      {/* 11. Manager-Only Sales Reports & 1-Year Bill Archive Modal (Phase 6D) */}
+      <PosReportsModal
+        isOpen={isReportsOpen}
+        onClose={() => setIsReportsOpen(false)}
+        onOpenBillHistory={() => setIsBillHistoryOpen(true)}
+      />
+
+      {/* 12. USB Thermal Printer Setup Modal (Phase 6F) */}
+      <PosPrinterSettingsModal
+        isOpen={isPrinterModalOpen}
+        onClose={() => setIsPrinterModalOpen(false)}
       />
     </div>
   );
