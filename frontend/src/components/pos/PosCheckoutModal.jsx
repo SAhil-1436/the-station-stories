@@ -34,6 +34,8 @@ import {
   createLocalBill,
   getRegisteredDevice,
   getOfflineLease,
+  getLocalRestaurantSettings,
+  toPaise,
 } from '../../db/posDatabase';
 import { getActiveOfflineLease } from '../../utils/offlineAuth';
 
@@ -62,6 +64,9 @@ export default function PosCheckoutModal({
   customerName = '',
   customerPhone = '',
   subtotal = 0,
+  tax = 0,
+  taxRate = 0,
+  gstEnabled = false,
   payableTotal = 0,
   onBillSuccess,
   isOffline = false,
@@ -207,6 +212,13 @@ export default function PosCheckoutModal({
     }
 
     // OFFLINE BILLING PATH
+    // NOTE / KNOWN ISSUE (Phase 6A -> Phase 6C):
+    // Local offline bills now generate TSS-YYYYMMDD-XXXX using local billSequences (IST).
+    // Because the online backend path below also generates TSS-YYYYMMDD-XXXX, both paths
+    // could issue identical numbers on the same day. Phase 6C will resolve this by retiring
+    // the online billing path or reconciling sequence prefixes.
+    // Also note: offline bills read GST settings from IndexedDB (disabled by default), which
+    // may differ from backend RestaurantSetting until Phase 6B/6C unifies local settings.
     if (isOffline) {
       if (paymentMethod !== 'CASH') {
         isSubmittingRef.current = false;
@@ -230,6 +242,9 @@ export default function PosCheckoutModal({
           );
         }
 
+        const localSettings = await getLocalRestaurantSettings();
+        const configuredTaxRate = Number(localSettings.cgstRate || 0) + Number(localSettings.sgstRate || 0);
+
         const localBill = await createLocalBill({
           clientUuid: keyToUse,
           deviceId: device.deviceId,
@@ -240,18 +255,16 @@ export default function PosCheckoutModal({
           customerPhone: customerPhone.trim() ? customerPhone.trim() : null,
           customerName: customerName.trim() ? customerName.trim() : null,
           paymentMethod: 'CASH',
-          subtotal: subtotal,
-          taxRate: 5.0,
-          taxAmount: Math.round(subtotal * 0.05 * 100) / 100,
-          discountAmount: 0,
-          payableAmount: payableTotal,
+          gstEnabled: Boolean(localSettings.gstEnabled),
+          taxRate: Boolean(localSettings.gstEnabled) ? configuredTaxRate : 0,
+          discountPaise: 0,
+          cashTenderedPaise: cashValidation.tenderedPaise,
           notes: orderNotes.trim() ? orderNotes.trim() : null,
           items: cart.map((item) => ({
             menuItemId: item.id,
             name: item.name,
-            unitPrice: item.price,
+            unitPricePaise: Number.isInteger(item.unitPricePaise) ? item.unitPricePaise : toPaise(item.price),
             quantity: item.quantity,
-            subtotal: Math.round(item.price * item.quantity * 100) / 100,
             notes: item.notes && item.notes.trim() ? item.notes.trim() : null,
           })),
         });
@@ -287,6 +300,18 @@ export default function PosCheckoutModal({
       })),
     };
 
+    // Persist in-flight marker BEFORE dispatching POST so browser refresh/crash mid-request
+    // preserves the exact idempotencyKey and forces reconciliation rather than duplicate billing.
+    const preDispatchMarker = saveAmbiguousMarker({
+      idempotencyKey: keyToUse,
+      orderType,
+      cabinTableRef: orderType === 'DINE_IN' ? cabinTableRef.trim() : null,
+      itemCount: cart.reduce((s, i) => s + i.quantity, 0),
+      estimatedTotal: payableTotal,
+      paymentMethod,
+      reason: 'Submission in progress or interrupted before server response was received',
+    });
+
     try {
       const response = await posApi.createPosBill(billPayload, keyToUse);
       isSubmittingRef.current = false;
@@ -299,8 +324,8 @@ export default function PosCheckoutModal({
       const classification = classifyBillError(err);
 
       if (classification === SUBMISSION_LIFECYCLE.AMBIGUOUS_OUTCOME) {
-        // Save minimal safe marker preserving original idempotency key (no tokens, no credentials)
         const marker = saveAmbiguousMarker({
+          ...(preDispatchMarker || {}),
           idempotencyKey: keyToUse,
           orderType,
           cabinTableRef: orderType === 'DINE_IN' ? cabinTableRef.trim() : null,
@@ -312,7 +337,9 @@ export default function PosCheckoutModal({
         setAmbiguousMarkerData(marker);
         setSubmissionState(SUBMISSION_LIFECYCLE.AMBIGUOUS_OUTCOME);
       } else {
-        // Definitively failed (e.g. 400 Bad Request, out of stock, validation)
+        // Definitively failed BEFORE persistence (e.g. 400 Bad Request, 401, 403, 404, 422):
+        // Safe to clear in-flight marker so counter is not falsely locked.
+        clearAmbiguousMarker();
         setSubmissionState(SUBMISSION_LIFECYCLE.DEFINITIVELY_FAILED);
         setErrorMessage(
           err.message || 'Failed to finalize bill. Please check dish availability.'
@@ -917,8 +944,8 @@ export default function PosCheckoutModal({
                   <span className="font-mono text-body">₹0.00</span>
                 </div>
                 <div className="flex justify-between text-body-muted">
-                  <span>Tax (GST Disabled):</span>
-                  <span className="font-mono text-emerald-600 font-semibold">₹0.00</span>
+                  <span>Tax ({gstEnabled && taxRate > 0 ? `GST ${taxRate}%` : 'GST Disabled'}):</span>
+                  <span className="font-mono text-emerald-600 font-semibold">{formatINR(tax)}</span>
                 </div>
                 <div className="flex justify-between items-baseline pt-2 border-t border-lavender-200 font-bold text-plum-royal">
                   <span className="font-serif text-base">Payable Total:</span>

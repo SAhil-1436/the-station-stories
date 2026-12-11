@@ -88,8 +88,8 @@ export default function PosReceiptPreviewModal({
       subtotal: bill.subtotal,
       discountAmount: bill.discountAmount || 0,
       taxRate: bill.taxRate || 0,
-      totalTax: bill.taxAmount || 0,
-      grandTotal: bill.payableAmount,
+      totalTax: bill.totalTax ?? bill.taxAmount ?? 0,
+      grandTotal: bill.grandTotal ?? bill.payableAmount ?? 0,
       footerText: '*** THANK YOU FOR VISITING! ***',
       printerWidth: '58mm',
     };

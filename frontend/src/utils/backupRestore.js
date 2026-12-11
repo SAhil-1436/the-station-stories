@@ -8,7 +8,7 @@
  * 4. SHA-256 integrity validation and safe restore into Dexie IndexedDB.
  */
 
-import { posDb, exportBackupPayload, importBackupPayload } from '../db/posDatabase.js';
+import { posDb, exportBackupPayload, importBackupPayload, CURRENT_SCHEMA_VERSION } from '../db/posDatabase.js';
 import { buf2hex } from './offlineAuth.js';
 
 /**
@@ -40,6 +40,7 @@ export async function createBackupPackage() {
   const backupObject = {
     app: 'The Station Stories POS',
     formatVersion: '1.0.0',
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     exportTimestamp: timestamp,
     deviceId: deviceId,
     deviceName: device?.deviceName || 'Station Stories Counter POS',
@@ -164,9 +165,13 @@ export async function restoreBackupFromContent(backupJsonString) {
     restoredCounts: counts,
   });
 
+  const skippedText = counts.skippedBills > 0
+    ? ` (${counts.skippedBills} duplicate/conflicting bill(s) skipped safely)`
+    : '';
+
   return {
     success: true,
-    message: `Restored ${counts.bills} bills and ${counts.queueItems} sync queue records from backup dated ${backupObject.exportTimestamp}`,
+    message: `Restored ${counts.bills} bills and ${counts.queueItems} sync queue records from backup dated ${backupObject.exportTimestamp}${skippedText}`,
     recordCounts: counts,
     backupMeta: backupObject,
   };

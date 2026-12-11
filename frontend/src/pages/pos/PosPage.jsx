@@ -48,6 +48,16 @@ import {
   getRegisteredDevice,
   saveDeviceRegistration,
   saveOfflineLease,
+  DEFAULT_LOCAL_SETTINGS,
+  getLocalRestaurantSettings,
+  calculateOrderTotals,
+  toPaise,
+  paiseToRupees,
+  requestPersistentStorage,
+  saveDraftOrder,
+  getDraftOrder,
+  clearDraftOrder,
+  reconcileDraftCartWithCatalog,
 } from '../../db/posDatabase';
 import syncEngine from '../../services/syncEngine';
 
@@ -109,6 +119,12 @@ export default function PosPage() {
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const [isIdleLocked, setIsIdleLocked] = useState(false);
   const [isUsingCachedCatalog, setIsUsingCachedCatalog] = useState(false);
+
+  // Phase 6A Data Layer Foundation State
+  const [storageStatus, setStorageStatus] = useState({ supported: true, persisted: null, status: 'checking' });
+  const [localSettings, setLocalSettings] = useState(() => ({ ...DEFAULT_LOCAL_SETTINGS }));
+  const [draftChangeNotice, setDraftChangeNotice] = useState(null);
+  const hasHydratedDraftRef = useRef(false);
 
   // Authoritative Completed Bill Details
   const [finalizedBill, setFinalizedBill] = useState(null);
@@ -232,14 +248,30 @@ export default function PosPage() {
     initDeviceAndLease();
   }, [user]);
 
+  // Request persistent IndexedDB storage & load local restaurant settings on mount
+  useEffect(() => {
+    let mounted = true;
+    requestPersistentStorage().then((res) => {
+      if (mounted) setStorageStatus(res);
+    });
+    getLocalRestaurantSettings().then((settings) => {
+      if (mounted) setLocalSettings(settings);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   // Refs
   const searchInputRef = useRef(null);
 
-  // 1. Fetch live categories and menu items with IndexedDB offline caching
+  // 1. Fetch live categories and menu items with IndexedDB offline caching & draft restoration
   const fetchCatalog = useCallback(async () => {
     setLoading(true);
     setError(null);
     setIsUsingCachedCatalog(false);
+    let loadedItems = null;
+
     try {
       const [catsData, itemsData] = await Promise.all([
         posApi.getPosCategories(),
@@ -249,6 +281,7 @@ export default function PosPage() {
       const validItems = Array.isArray(itemsData) ? itemsData : [];
       setCategories(validCats);
       setMenuItems(validItems);
+      loadedItems = validItems;
       // Cache in IndexedDB for offline counter operations
       await cacheCatalog(validCats, validItems);
     } catch (err) {
@@ -258,6 +291,7 @@ export default function PosPage() {
         if (cached.isCached) {
           setCategories(cached.categories);
           setMenuItems(cached.menuItems);
+          loadedItems = cached.menuItems;
           setIsUsingCachedCatalog(true);
         } else {
           setError(err.message || 'Failed to connect to billing server and no offline cache available.');
@@ -266,6 +300,30 @@ export default function PosPage() {
         setError(err.message || 'Failed to connect to billing server.');
       }
     } finally {
+      if (loadedItems !== null && !hasHydratedDraftRef.current) {
+        try {
+          const savedDraft = await getDraftOrder();
+          if (savedDraft) {
+            const { restoredDraft, changes } = reconcileDraftCartWithCatalog(savedDraft, loadedItems);
+            if (restoredDraft) {
+              setCart(restoredDraft.cart);
+              setOrderType(restoredDraft.orderType);
+              setCabinTableRef(restoredDraft.cabinTableRef);
+              setCustomerPhone(restoredDraft.customerPhone);
+              setCustomerName(restoredDraft.customerName);
+              setSelectedCartItemId(restoredDraft.selectedCartItemId);
+              if (changes.hasChanges) {
+                await saveDraftOrder(restoredDraft);
+                setDraftChangeNotice(changes);
+              }
+            }
+          }
+        } catch (draftErr) {
+          console.warn('Failed to restore draft order from IndexedDB:', draftErr);
+        } finally {
+          hasHydratedDraftRef.current = true;
+        }
+      }
       setLoading(false);
     }
   }, []);
@@ -273,6 +331,25 @@ export default function PosPage() {
   useEffect(() => {
     fetchCatalog();
   }, [fetchCatalog]);
+
+  // Debounced persistence of in-progress draft cart & order fields to IndexedDB
+  useEffect(() => {
+    if (!hasHydratedDraftRef.current || finalizedBill) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      saveDraftOrder({
+        cart,
+        orderType,
+        cabinTableRef,
+        customerPhone,
+        customerName,
+        selectedCartItemId,
+      }).catch((err) => console.warn('Failed to persist draft order:', err));
+    }, 350);
+
+    return () => clearTimeout(timer);
+  }, [cart, orderType, cabinTableRef, customerPhone, customerName, selectedCartItemId, finalizedBill]);
 
   // 2. Filtered items computed via memoization
   const filteredItems = useMemo(() => {
@@ -310,34 +387,29 @@ export default function PosPage() {
     return items;
   }, [menuItems, selectedCategory, dietFilter, searchQuery]);
 
-  // 3. Integer Paise Arithmetic for Financial Integrity
+  // 3. Integer Paise Arithmetic for Financial Integrity (Single Source of Truth)
   const financialTotals = useMemo(() => {
-    const subtotalPaise = cart.reduce((sum, item) => {
-      const itemPricePaise = Math.round(Number(item.price || 0) * 100);
-      return sum + itemPricePaise * item.quantity;
-    }, 0);
-
-    const subtotal = subtotalPaise / 100;
-    const discountPaise = 0; // Phase 5.2 discount feature (NONE)
-    const discount = discountPaise / 100;
-    const taxPaise = 0; // GST disabled
-    const tax = taxPaise / 100;
-    const payablePaise = subtotalPaise - discountPaise + taxPaise;
-    const payableTotal = payablePaise / 100;
-    const totalItemUnits = cart.reduce((sum, item) => sum + item.quantity, 0);
+    const gstEnabled = Boolean(localSettings.gstEnabled);
+    const configuredTaxRate = Number(localSettings.cgstRate || 0) + Number(localSettings.sgstRate || 0);
+    const computed = calculateOrderTotals(cart, {
+      discountPaise: 0,
+      gstEnabled,
+      taxRatePercent: configuredTaxRate,
+    });
 
     return {
-      subtotalPaise,
-      subtotal,
-      discountPaise,
-      discount,
-      taxPaise,
-      tax,
-      payablePaise,
-      payableTotal,
-      totalItemUnits,
+      subtotalPaise: computed.subtotalPaise,
+      subtotal: computed.subtotal,
+      discountPaise: computed.discountPaise,
+      discount: computed.discountAmount,
+      taxPaise: computed.taxPaise,
+      tax: computed.totalTax,
+      taxRate: computed.taxRate,
+      payablePaise: computed.grandTotalPaise,
+      payableTotal: computed.grandTotal,
+      totalItemUnits: computed.totalItemUnits,
     };
-  }, [cart]);
+  }, [cart, localSettings]);
 
   // Check if any items in cart are currently marked unavailable (86)
   const unavailableCartItems = useMemo(() => {
@@ -373,13 +445,15 @@ export default function PosPage() {
         };
         return updated;
       } else {
+        const unitPricePaise = toPaise(item.price);
         return [
           ...prevCart,
           {
             id: item.id,
             name: item.name,
             hindiName: item.hindiName,
-            price: Number(item.price),
+            unitPricePaise,
+            price: paiseToRupees(unitPricePaise),
             veg: item.veg ?? item.isVeg ?? true,
             quantity: 1,
             notes: '',
@@ -422,6 +496,7 @@ export default function PosPage() {
     setCart([]);
     setSelectedCartItemId(null);
     setIsClearModalOpen(false);
+    clearDraftOrder().catch(() => {});
   };
 
   // 5. Customer Phone Lookup
@@ -468,7 +543,8 @@ export default function PosPage() {
     setPreviewedTotalAtCheckout(financialTotals.payableTotal);
     setIsCheckoutModalOpen(false);
     setIsBillSuccessModalOpen(true);
-    // Note: Do NOT clear cart yet! Cart is cleared only on deliberate "Start New Order" action.
+    clearDraftOrder().catch(() => {});
+    // Note: Do NOT clear cart state yet! Cart UI is cleared only on deliberate "Start New Order" action.
   };
 
   // Start new order (deliberate user action)
@@ -482,6 +558,7 @@ export default function PosPage() {
     setCustomerPhone('');
     setCustomerName('');
     setCustomerFound(null);
+    clearDraftOrder().catch(() => {});
   };
 
   // View Authoritative Finalized Thermal Receipt (server or local bill)
@@ -666,6 +743,29 @@ export default function PosPage() {
         </div>
 
         <div className="flex items-center gap-2">
+          {/* IndexedDB Persistence Status Badge */}
+          {storageStatus.status !== 'checking' && (
+            <span
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+                storageStatus.persisted
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-amber-50 text-amber-800 border-amber-200'
+              }`}
+              title={
+                storageStatus.persisted
+                  ? 'Browser persistent storage granted (IndexedDB protected from automatic eviction)'
+                  : 'Browser persistent storage not granted — take regular USB backups'
+              }
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  storageStatus.persisted ? 'bg-emerald-500' : 'bg-amber-500'
+                }`}
+              />
+              <span>{storageStatus.persisted ? 'Storage: Persistent' : 'Storage: Temporary'}</span>
+            </span>
+          )}
+
           {/* Sync Center Trigger */}
           <button
             type="button"
@@ -700,6 +800,40 @@ export default function PosPage() {
           </button>
         </div>
       </div>
+
+      {/* Draft Cart Revalidation Notice (if restored cart adjusted against updated catalog) */}
+      {draftChangeNotice && draftChangeNotice.hasChanges && (
+        <div className="mb-2.5 p-3 rounded-2xl bg-blue-50 border border-blue-200 text-blue-950 flex items-start justify-between gap-3 text-xs shadow-xs shrink-0">
+          <div className="flex items-start gap-2.5">
+            <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-bold text-blue-900">Saved Draft Order Adjusted Against Current Catalog</div>
+              {draftChangeNotice.droppedItems.length > 0 && (
+                <div className="text-[11px] text-blue-800">
+                  Removed unavailable/deleted item(s):{' '}
+                  {draftChangeNotice.droppedItems.map((d) => `${d.name} (${d.reason})`).join(', ')}.
+                </div>
+              )}
+              {draftChangeNotice.priceUpdates.length > 0 && (
+                <div className="text-[11px] text-blue-800">
+                  Updated price(s):{' '}
+                  {draftChangeNotice.priceUpdates
+                    .map((p) => `${p.name}: ${formatINR(p.oldPrice)} → ${formatINR(p.newPrice)}`)
+                    .join(', ')}.
+                </div>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDraftChangeNotice(null)}
+            className="text-blue-600 hover:text-blue-900 p-1 rounded-lg"
+            aria-label="Dismiss draft notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Ambiguous Submission Warning & Counter Lockout Banner */}
       {ambiguousMarker && (
@@ -1139,7 +1273,8 @@ export default function PosPage() {
           ) : (
             cart.map((item) => {
               const isSelected = selectedCartItemId === item.id;
-              const itemTotal = (Math.round(item.price * 100) * item.quantity) / 100;
+              const unitPaise = Number.isInteger(item.unitPricePaise) ? item.unitPricePaise : toPaise(item.price);
+              const itemTotal = paiseToRupees(unitPaise * item.quantity);
               const isEditingNotes = editingNotesItemId === item.id;
               const isItemUnavailable = unavailableCartItems.some((u) => u.id === item.id);
 
@@ -1279,10 +1414,10 @@ export default function PosPage() {
               <span className="flex items-center gap-1">
                 <span>Tax</span>
                 <span className="text-[10px] px-1 rounded bg-lavender-200 text-plum-royal font-medium">
-                  GST Disabled
+                  {localSettings.gstEnabled && financialTotals.taxRate > 0 ? `GST ${financialTotals.taxRate}%` : 'GST Disabled'}
                 </span>
               </span>
-              <span className="font-mono text-emerald-600 font-semibold">₹0.00</span>
+              <span className="font-mono text-emerald-600 font-semibold">{formatINR(financialTotals.tax)}</span>
             </div>
             <div className="flex justify-between text-body-muted">
               <span>Discount</span>
@@ -1381,6 +1516,9 @@ export default function PosPage() {
         customerName={customerName}
         customerPhone={customerPhone}
         subtotal={financialTotals.subtotal}
+        tax={financialTotals.tax}
+        taxRate={financialTotals.taxRate}
+        gstEnabled={Boolean(localSettings.gstEnabled)}
         payableTotal={financialTotals.payableTotal}
         onBillSuccess={handleBillSuccess}
         isOffline={!isOnline}

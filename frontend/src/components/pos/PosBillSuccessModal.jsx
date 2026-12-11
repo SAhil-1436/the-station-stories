@@ -78,8 +78,8 @@ export default function PosBillSuccessModal({
           subtotal: bill.subtotal,
           discountAmount: bill.discountAmount || 0,
           taxRate: bill.taxRate || 0,
-          totalTax: bill.taxAmount || bill.totalTax || 0,
-          grandTotal: bill.payableAmount || bill.grandTotal,
+          totalTax: bill.totalTax ?? bill.taxAmount ?? 0,
+          grandTotal: bill.grandTotal ?? bill.payableAmount ?? 0,
           footerText: '*** THANK YOU FOR VISITING! ***',
           printerWidth: '58mm',
         };
@@ -273,7 +273,7 @@ export default function PosBillSuccessModal({
             {pdfSuccess && (
               <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                58mm Receipt PDF downloaded successfully ({bill.billNumber})
+                58mm Receipt PDF downloaded successfully ({bill.billNumber || bill.localReference})
               </span>
             )}
             {pdfError && (
