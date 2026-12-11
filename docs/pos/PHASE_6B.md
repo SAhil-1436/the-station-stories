@@ -112,12 +112,16 @@ Implemented in `frontend/src/db/posDatabase.js` (`CURRENT_SCHEMA_VERSION = 4`):
 - **Result:** `PHASE 6A TEST RESULTS: 58 PASSED, 0 FAILED` (exit code `0`).
 
 ### Production Build (`npm run build` in `frontend/`)
-- **Result:** Succeeded (exit code `0`) in `2.50s` (`vite v5.4.21`, `2552` modules transformed, `PWA v2.0.0` `generateSW`, `57 entries (1998.41 KiB)`).
+- **Result (Initial Phase 6B):** Succeeded (exit code `0`) in `2.50s` (`vite v5.4.21`, `2552` modules transformed, `PWA v2.0.0` `generateSW`, `57 entries`).
+
+### Phase 6B Hardening Addendum (Pre-6C)
+- **Atomic Initial Manager Lock:** `saveLocalStaffRecord()` in `frontend/src/db/posDatabase.js` re-checks `allStaff.length === 0` and `role === 'MANAGER'` inside the `'rw'` `db.localStaff` transaction so concurrent `setupFirstLocalManager()` calls can create strictly 1 initial `MANAGER` account.
+- **Deny-By-Default Data-Layer Authorization:** `assertManagerPermission(options, actionLabel)` became async and enforces both `actorRole === 'MANAGER'` and a valid `actorId` corresponding to an active `MANAGER` record in `db.localStaff` across Settings, Catalog, and Staff CRUD (also passing `actor={staff}` from `PosManagementModal.jsx`).
+- **Updated Test Verification (`node frontend/test-phase-6b.mjs`):** `PHASE 6B TEST RESULTS: 35 PASSED, 0 FAILED` (exit code `0`), including concurrent `setupFirstLocalManager()` atomicity and missing/forged `actorId` rejection tests.
 
 ---
 
 ## 7. Known Issues & Remaining Work (Pending Phase 6C)
 
-1. **Online vs Offline Checkout Path (Phase 6C Scope):** When the browser reports `navigator.onLine === true` while Spring Boot is unavailable, checkout still attempts the online `posApi.createPosBill()` path (`isOffline={!isOnline}`). Phase 6C will convert billing exclusively to local-authoritative creation and retire the online bill path (also resolving same-day `TSS-YYYYMMDD-XXXX` overlap noted in Phase 6A).
-2. **Legacy Receipt Header Fallbacks & Bill History:** Removing fallback strings inside `PosReceiptPreviewModal.jsx` / `PosBillSuccessModal.jsx` and implementing local bill history + void/cancel/refund remain Phase 6C tasks.
-3. **Browser Secure Context for `crypto.subtle`:** PBKDF2 requires HTTPS or `localhost`/`127.0.0.1` in Chromium/Edge; production counter deployment uses installed PWA over HTTPS or local origin.
+1. **Completed in subsequent Phase 6C–6G:** Online checkout path retired in favor of local-authoritative billing, local bill history/cancel/refund implemented, reports/archive implemented, backup/restore rewritten, ESC/POS USB printing added, and platform readiness documented.
+2. **Browser Secure Context for `crypto.subtle`:** PBKDF2 requires HTTPS or `localhost`/`127.0.0.1` in Chromium/Edge; production counter deployment uses installed PWA over HTTPS or local origin.
