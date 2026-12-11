@@ -29,9 +29,11 @@ import {
   HardDrive,
   Lock,
   Database,
+  Users,
+  Settings,
+  UtensilsCrossed,
 } from 'lucide-react';
-import useAuth from '../../hooks/useAuth';
-import * as posApi from '../../services/posApi';
+import { usePosAuth } from '../../contexts/PosAuthContext';
 import PosReceiptPreviewModal from '../../components/pos/PosReceiptPreviewModal';
 import PosShortcutsModal from '../../components/pos/PosShortcutsModal';
 import PosCheckoutModal from '../../components/pos/PosCheckoutModal';
@@ -40,14 +42,12 @@ import ConfirmModal from '../../components/admin/ConfirmModal';
 import PosSyncCenterModal from '../../components/pos/PosSyncCenterModal';
 import PosBackupRestoreModal from '../../components/pos/PosBackupRestoreModal';
 import PosIdleLockModal from '../../components/pos/PosIdleLockModal';
+import PosManagementModal from '../../components/pos/PosManagementModal';
 import { getAmbiguousMarker } from '../../utils/submissionLifecycle';
 import {
-  posDb,
-  cacheCatalog,
-  getCachedCatalog,
-  getRegisteredDevice,
-  saveDeviceRegistration,
-  saveOfflineLease,
+  getLocalCatalog,
+  lookupLocalCustomerByPhone,
+  getSyncStats,
   DEFAULT_LOCAL_SETTINGS,
   getLocalRestaurantSettings,
   calculateOrderTotals,
@@ -59,7 +59,6 @@ import {
   clearDraftOrder,
   reconcileDraftCartWithCatalog,
 } from '../../db/posDatabase';
-import syncEngine from '../../services/syncEngine';
 
 /**
  * POS Foundation & Desktop Counter Billing Interface (Phase 5.1 & Phase 5.2)
@@ -79,7 +78,7 @@ import syncEngine from '../../services/syncEngine';
  * - Ivory + Royal Plum + Champagne Gold design system
  */
 export default function PosPage() {
-  const { user } = useAuth();
+  const { staff, isManager, logout } = usePosAuth();
 
   // Catalog State
   const [categories, setCategories] = useState([]);
@@ -112,13 +111,14 @@ export default function PosPage() {
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
 
-  // Phase 5.4 Offline PWA Modals & State
+  // Phase 5.4 / 6B Offline PWA Modals & State
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const [isIdleLocked, setIsIdleLocked] = useState(false);
-  const [isUsingCachedCatalog, setIsUsingCachedCatalog] = useState(false);
+  const [isManagementOpen, setIsManagementOpen] = useState(false);
+  const [managementTab, setManagementTab] = useState('menu');
 
   // Phase 6A Data Layer Foundation State
   const [storageStatus, setStorageStatus] = useState({ supported: true, persisted: null, status: 'checking' });
@@ -148,16 +148,19 @@ export default function PosPage() {
     setAmbiguousMarker(getAmbiguousMarker());
   }, [isCheckoutModalOpen]);
 
-  // Sync Engine Background Lifecycle
+  // Connectivity monitor & local queue counter (NO automatic backend sync or device lease required in Phase 6B)
   useEffect(() => {
-    syncEngine.start();
-    const unsubscribe = syncEngine.subscribe((status) => {
-      setIsOnline(status.isOnline);
-      setPendingSyncCount(status.totalUnsynced);
-    });
+    const updateConnectivity = () => setIsOnline(navigator.onLine);
+    window.addEventListener('online', updateConnectivity);
+    window.addEventListener('offline', updateConnectivity);
+
+    getSyncStats()
+      .then((stats) => setPendingSyncCount(stats?.totalUnsynced || 0))
+      .catch(() => {});
+
     return () => {
-      unsubscribe();
-      syncEngine.stop();
+      window.removeEventListener('online', updateConnectivity);
+      window.removeEventListener('offline', updateConnectivity);
     };
   }, []);
 
@@ -181,73 +184,6 @@ export default function PosPage() {
     };
   }, []);
 
-  // Device Enrollment & Asymmetric Offline Lease Initialization
-  useEffect(() => {
-    async function initDeviceAndLease() {
-      try {
-        let device = await getRegisteredDevice();
-        if (!device && syncEngine.isOnline) {
-          const deviceId = `DEV-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-          const regRes = await posApi.registerPosDevice({
-            deviceId,
-            deviceName: 'Station Stories Counter POS',
-            browserInfo: navigator.userAgent ? navigator.userAgent.slice(0, 100) : 'Browser',
-            osInfo: navigator.platform || 'macOS',
-          });
-          await saveDeviceRegistration(regRes);
-          device = regRes;
-        }
-
-        if (syncEngine.isOnline && user?.id) {
-          // Fetch and store backend RSA-2048 public key
-          let spkiKey = null;
-          try {
-            const pubKeyRes = await posApi.getPosPublicKey();
-            spkiKey = pubKeyRes?.publicKey || pubKeyRes?.spkiBase64 || pubKeyRes?.publicKeySpkiBase64;
-            if (spkiKey) {
-              await posDb.appSettings.put({
-                key: 'pos_rsa_public_key',
-                value: spkiKey,
-                updatedAt: new Date().toISOString(),
-              });
-            }
-          } catch (e) {
-            console.warn('Failed to fetch POS public key:', e);
-          }
-
-          // Request / Refresh 24-hour asymmetric offline lease
-          if (device?.deviceId) {
-            try {
-              const leaseRes = await posApi.requestOfflineLease({
-                deviceId: device.deviceId,
-                cashierId: user.id,
-                cashierUsername: user.username,
-              });
-              if (leaseRes?.leaseToken) {
-                await saveOfflineLease({
-                  cashierId: user.id,
-                  deviceId: device.deviceId,
-                  cashierUsername: user.username,
-                  cashierFullName: user.fullName || user.username,
-                  leaseToken: leaseRes.leaseToken,
-                  publicKeySpkiBase64: leaseRes.publicKeySpkiBase64 || spkiKey,
-                  issuedAt: leaseRes.issuedAt,
-                  expiresAt: leaseRes.expiresAt,
-                });
-              }
-            } catch (leaseErr) {
-              console.warn('Failed to renew offline lease:', leaseErr);
-            }
-          }
-        }
-      } catch (err) {
-        console.error('Error during POS device/lease initialization:', err);
-      }
-    }
-
-    initDeviceAndLease();
-  }, [user]);
-
   // Request persistent IndexedDB storage & load local restaurant settings on mount
   useEffect(() => {
     let mounted = true;
@@ -265,40 +201,20 @@ export default function PosPage() {
   // Refs
   const searchInputRef = useRef(null);
 
-  // 1. Fetch live categories and menu items with IndexedDB offline caching & draft restoration
+  // 1. Load Categories and Menu Items strictly from IndexedDB (zero Spring Boot dependency)
   const fetchCatalog = useCallback(async () => {
     setLoading(true);
     setError(null);
-    setIsUsingCachedCatalog(false);
     let loadedItems = null;
 
     try {
-      const [catsData, itemsData] = await Promise.all([
-        posApi.getPosCategories(),
-        posApi.getPosMenuItems({ availableOnly: false }),
-      ]);
-      const validCats = Array.isArray(catsData) ? catsData : [];
-      const validItems = Array.isArray(itemsData) ? itemsData : [];
-      setCategories(validCats);
-      setMenuItems(validItems);
-      loadedItems = validItems;
-      // Cache in IndexedDB for offline counter operations
-      await cacheCatalog(validCats, validItems);
+      const localCatalog = await getLocalCatalog();
+      setCategories(localCatalog.categories);
+      setMenuItems(localCatalog.menuItems);
+      loadedItems = localCatalog.menuItems;
     } catch (err) {
-      console.warn('Network catalog fetch failed, loading IndexedDB offline cache:', err);
-      try {
-        const cached = await getCachedCatalog();
-        if (cached.isCached) {
-          setCategories(cached.categories);
-          setMenuItems(cached.menuItems);
-          loadedItems = cached.menuItems;
-          setIsUsingCachedCatalog(true);
-        } else {
-          setError(err.message || 'Failed to connect to billing server and no offline cache available.');
-        }
-      } catch (cacheErr) {
-        setError(err.message || 'Failed to connect to billing server.');
-      }
+      console.error('Failed to read local IndexedDB catalog:', err);
+      setError(err.message || 'Failed to read local POS catalog from IndexedDB.');
     } finally {
       if (loadedItems !== null && !hasHydratedDraftRef.current) {
         try {
@@ -445,7 +361,7 @@ export default function PosPage() {
         };
         return updated;
       } else {
-        const unitPricePaise = toPaise(item.price);
+        const unitPricePaise = Number.isInteger(item.pricePaise) ? item.pricePaise : toPaise(item.price);
         return [
           ...prevCart,
           {
@@ -499,7 +415,7 @@ export default function PosPage() {
     clearDraftOrder().catch(() => {});
   };
 
-  // 5. Customer Phone Lookup
+  // 5. Local IndexedDB Customer Phone Lookup
   const handlePhoneChange = async (e) => {
     const val = e.target.value.replace(/\D/g, '').slice(0, 10);
     setCustomerPhone(val);
@@ -507,7 +423,7 @@ export default function PosPage() {
     if (val.length === 10) {
       setCustomerLookupLoading(true);
       try {
-        const found = await posApi.lookupCustomer(val);
+        const found = await lookupLocalCustomerByPhone(val);
         if (found) {
           setCustomerFound(found);
           if (found.name && !customerName) {
@@ -708,13 +624,13 @@ export default function PosPage() {
               type="button"
               onClick={() => setIsSyncModalOpen(true)}
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-300 font-semibold text-[11px] shadow-2xs hover:bg-emerald-100 transition-colors"
-              title="Online - Connected to billing server. Click to open Sync Center."
+              title="Local-first mode active (browser online)."
             >
               <Wifi className="w-3.5 h-3.5 text-emerald-600" />
-              <span>Online</span>
+              <span>Local-First • Online</span>
               {pendingSyncCount > 0 && (
                 <span className="ml-1 px-1.5 py-0.2 rounded-full bg-amber-500 text-white text-[10px] font-mono font-bold">
-                  {pendingSyncCount} unsynced
+                  {pendingSyncCount} queued
                 </span>
               )}
             </button>
@@ -723,10 +639,10 @@ export default function PosPage() {
               type="button"
               onClick={() => setIsSyncModalOpen(true)}
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-bold text-[11px] shadow-2xs hover:bg-amber-200 transition-colors"
-              title="Offline Mode Active - Cash billing only. Click to open Sync Center."
+              title="Offline Mode Active - Standalone IndexedDB operations ready."
             >
               <WifiOff className="w-3.5 h-3.5 text-amber-700" />
-              <span>Offline Mode (Cash Only)</span>
+              <span>Offline Mode (Local DB)</span>
               {pendingSyncCount > 0 && (
                 <span className="ml-1 px-1.5 py-0.2 rounded-full bg-amber-600 text-white text-[10px] font-mono font-bold">
                   {pendingSyncCount} queued
@@ -734,15 +650,9 @@ export default function PosPage() {
               )}
             </button>
           )}
-
-          {isUsingCachedCatalog && (
-            <span className="text-[11px] text-body-muted italic hidden sm:inline">
-              (Loaded from offline cache)
-            </span>
-          )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {/* IndexedDB Persistence Status Badge */}
           {storageStatus.status !== 'checking' && (
             <span
@@ -766,22 +676,69 @@ export default function PosPage() {
             </span>
           )}
 
-          {/* Sync Center Trigger */}
+          {/* Local Customers Directory (Manager & Cashier) */}
           <button
             type="button"
-            onClick={() => setIsSyncModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-body-muted hover:text-plum-royal hover:bg-lavender-50 transition-colors text-[11px] font-medium border border-lavender-200"
-            title="Open Offline Sync Center"
+            onClick={() => {
+              setManagementTab('customers');
+              setIsManagementOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-body-muted hover:text-plum-royal hover:bg-lavender-50 transition-colors text-[11px] font-medium border border-lavender-200 cursor-pointer"
+            title="Manage & Search Local Customers"
           >
-            <Database className="w-3.5 h-3.5 text-gold" />
-            <span>Sync Center</span>
+            <Users className="w-3.5 h-3.5 text-gold" />
+            <span>Customers</span>
           </button>
+
+          {/* Manager-Only Local Menu, Staff & Settings Controls */}
+          {isManager && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setManagementTab('menu');
+                  setIsManagementOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-plum-royal bg-lavender-50 hover:bg-lavender-100 transition-colors text-[11px] font-semibold border border-lavender-200 cursor-pointer"
+                title="Manage Local Menu Items & Categories"
+              >
+                <UtensilsCrossed className="w-3.5 h-3.5 text-gold" />
+                <span>Menu & Categories</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setManagementTab('staff');
+                  setIsManagementOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-body-muted hover:text-plum-royal hover:bg-lavender-50 transition-colors text-[11px] font-medium border border-lavender-200 cursor-pointer"
+                title="Manage Local Staff & PINs"
+              >
+                <Users className="w-3.5 h-3.5 text-plum-royal" />
+                <span>Staff</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setManagementTab('settings');
+                  setIsManagementOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-body-muted hover:text-plum-royal hover:bg-lavender-50 transition-colors text-[11px] font-medium border border-lavender-200 cursor-pointer"
+                title="Local Restaurant & GST Settings"
+              >
+                <Settings className="w-3.5 h-3.5 text-gold" />
+                <span>Settings</span>
+              </button>
+            </>
+          )}
 
           {/* USB Backup / Restore Trigger */}
           <button
             type="button"
             onClick={() => setIsBackupModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-body-muted hover:text-plum-royal hover:bg-lavender-50 transition-colors text-[11px] font-medium border border-lavender-200"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-body-muted hover:text-plum-royal hover:bg-lavender-50 transition-colors text-[11px] font-medium border border-lavender-200 cursor-pointer"
             title="USB Backup & Restore"
           >
             <HardDrive className="w-3.5 h-3.5 text-gold" />
@@ -792,7 +749,7 @@ export default function PosPage() {
           <button
             type="button"
             onClick={() => setIsIdleLocked(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-body-muted hover:text-plum-royal hover:bg-lavender-50 transition-colors text-[11px] font-medium border border-lavender-200"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-body-muted hover:text-plum-royal hover:bg-lavender-50 transition-colors text-[11px] font-medium border border-lavender-200 cursor-pointer"
             title="Lock Counter (Requires PIN)"
           >
             <Lock className="w-3.5 h-3.5 text-plum-royal" />
@@ -990,7 +947,7 @@ export default function PosPage() {
                 Loading Counter Catalog...
               </div>
               <p className="text-xs text-body-muted mt-1">
-                Connecting to live server endpoints
+                Reading local IndexedDB storage
               </p>
             </div>
           ) : error ? (
@@ -1010,8 +967,33 @@ export default function PosPage() {
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-plum-royal hover:bg-plum-dark text-white text-xs font-semibold shadow-soft transition-all"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                <span>Retry Connection</span>
+                <span>Retry Loading Catalog</span>
               </button>
+            </div>
+          ) : menuItems.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center p-8 text-center text-body-muted max-w-md mx-auto">
+              <UtensilsCrossed className="w-10 h-10 text-gold mb-3" />
+              <div className="font-serif font-bold text-base text-plum-royal">
+                Local Menu Catalog Is Empty
+              </div>
+              <p className="text-xs mt-1 text-body-muted leading-relaxed">
+                {isManager
+                  ? 'Add real categories and menu items directly in local POS storage to start billing. No sample items are auto-seeded.'
+                  : 'Ask a POS Manager to add categories and menu items in Menu & Categories management.'}
+              </p>
+              {isManager && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManagementTab('menu');
+                    setIsManagementOpen(true);
+                  }}
+                  className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-plum-royal hover:bg-plum-dark text-ivory text-xs font-semibold shadow-soft cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5 text-gold" />
+                  <span>Open Menu & Categories</span>
+                </button>
+              )}
             </div>
           ) : filteredItems.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center p-8 text-center text-body-muted">
@@ -1547,7 +1529,7 @@ export default function PosPage() {
         tableRef={cabinTableRef}
         customerName={customerName}
         customerPhone={customerPhone}
-        cashierName={user?.fullName || user?.username || 'Counter Operator'}
+        cashierName={staff?.fullName || staff?.username || 'Counter Operator'}
         subtotal={financialTotals.subtotal}
         tax={financialTotals.tax}
         discount={financialTotals.discount}
@@ -1560,7 +1542,7 @@ export default function PosPage() {
         onClose={() => setIsShortcutsModalOpen(false)}
       />
 
-      {/* 6. Offline Sync Center Modal (Phase 5.4) */}
+      {/* 6. Offline Sync Center Modal (Phase 5.4 legacy utility retained) */}
       <PosSyncCenterModal
         isOpen={isSyncModalOpen}
         onClose={() => setIsSyncModalOpen(false)}
@@ -1572,12 +1554,29 @@ export default function PosPage() {
         onClose={() => setIsBackupModalOpen(false)}
       />
 
-      {/* 8. 5-minute Inactivity Idle Lock Modal (Phase 5.4) */}
+      {/* 8. 5-minute Inactivity Idle Lock Modal (Local Staff PIN) */}
       <PosIdleLockModal
         isLocked={isIdleLocked}
         onUnlock={() => setIsIdleLocked(false)}
-        cashierName={user?.fullName || user?.username || 'Counter Cashier'}
-        cashierId={user?.id}
+        onSwitchUser={() => {
+          setIsIdleLocked(false);
+          logout();
+        }}
+        cashierName={staff?.fullName || staff?.username || 'Counter Cashier'}
+      />
+
+      {/* 9. Standalone Local POS Management Modal (Menu, Customers, Staff, Settings) */}
+      <PosManagementModal
+        isOpen={isManagementOpen}
+        onClose={() => setIsManagementOpen(false)}
+        initialTab={managementTab}
+        onCatalogUpdated={fetchCatalog}
+        onSettingsUpdated={(updated) => setLocalSettings(updated)}
+        onSelectCustomerForOrder={(cust) => {
+          setCustomerPhone(cust.phone || '');
+          setCustomerName(cust.name || '');
+          setCustomerFound(cust);
+        }}
       />
     </div>
   );

@@ -10,8 +10,9 @@ import { generateUuid } from '../utils/submissionLifecycle.js';
  * - v2: Adds billSequences, archivedBills, archivedBillItems, draftOrder + non-unique billDateIst/billNumber indexes,
  *       and runs .upgrade(tx) to deduplicate/normalize dirty v1 rows and backfill integer-paise totals.
  * - v3: Converts clientUuid, localReference, and billNumber to unique (&) indexes after v2 cleanup.
+ * - v4: Adds localStaff store for standalone local PIN authentication & role permissions, and normalizes catalog/customer paise fields.
  */
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 export const db = new Dexie('StationStoriesPosDb');
 
 // Version 1 Schema Definition (Preserved for clean Dexie upgrade path)
@@ -463,6 +464,76 @@ db.version(3).stores({
   draftOrder: 'key, updatedAt',
 });
 
+// Version 4: Standalone POS (localStaff + integer-paise catalog/customer normalization)
+db.version(4).stores({
+  categories: 'id, name, displayOrder, active',
+  menuItems: 'id, categoryId, name, price, veg, available',
+  customers: 'id, phone, name, loyaltyPoints',
+  localBills: '++id, &clientUuid, &localReference, &billNumber, serverBillId, serverBillNumber, status, syncStatus, cashierId, deviceId, billDateIst, createdAt',
+  localBillItems: '++id, localBillId, clientUuid, menuItemId, name, unitPrice, quantity, subtotal',
+  syncQueue: '++id, clientUuid, entityType, action, status, retryCount, nextRetryAt, createdAt',
+  operationRecords: 'operationKey, cashierId, status, clientUuid, createdAt',
+  deviceRegistration: 'deviceId, deviceName, registeredAt, isRevoked',
+  offlineAuthorization: 'cashierId, deviceId, expiresAt',
+  appSettings: 'key, updatedAt',
+  backupMetadata: '++id, filename, checksum, createdAt',
+  syncMetadata: 'key, lastSyncAt',
+  billSequences: 'dateIst, lastSeq, updatedAt',
+  archivedBills: '++id, &clientUuid, &billNumber, &localReference, billDateIst, billMonthIst, billYearIst, createdAt, archivedAt',
+  archivedBillItems: '++id, archivedBillId, clientUuid, menuItemId',
+  draftOrder: 'key, updatedAt',
+  localStaff: '++id, &username, role, active, createdAt',
+}).upgrade(async (tx) => {
+  const categoriesTable = tx.table('categories');
+  const menuItemsTable = tx.table('menuItems');
+  const customersTable = tx.table('customers');
+
+  const [cats, items, customers] = await Promise.all([
+    categoriesTable.toArray(),
+    menuItemsTable.toArray(),
+    customersTable.toArray(),
+  ]);
+
+  for (const cat of cats) {
+    await categoriesTable.put({
+      ...cat,
+      displayOrder: Number.isFinite(Number(cat.displayOrder)) ? Number(cat.displayOrder) : 0,
+      active: cat.active !== undefined ? Boolean(cat.active) : true,
+    });
+  }
+
+  for (const item of items) {
+    const pricePaise = Number.isInteger(item.pricePaise)
+      ? Math.max(0, item.pricePaise)
+      : Math.max(0, toPaise(item.price ?? 0));
+    await menuItemsTable.put({
+      ...item,
+      pricePaise,
+      price: paiseToRupees(pricePaise),
+      veg: item.veg !== undefined ? Boolean(item.veg) : (item.isVeg !== undefined ? Boolean(item.isVeg) : true),
+      available: item.available !== undefined ? Boolean(item.available) : (item.isAvailable !== undefined ? Boolean(item.isAvailable) : true),
+      active: item.active !== undefined ? Boolean(item.active) : true,
+    });
+  }
+
+  for (const cust of customers) {
+    const totalSpentPaise = Number.isInteger(cust.totalSpentPaise)
+      ? Math.max(0, cust.totalSpentPaise)
+      : Math.max(0, toPaise(cust.totalSpent ?? 0));
+    const cleanPhone = String(cust.phone || '').replace(/\D/g, '').slice(-10);
+    await customersTable.put({
+      ...cust,
+      phone: cleanPhone || String(cust.phone || ''),
+      visitCount: Number.isFinite(Number(cust.visitCount ?? cust.totalVisits))
+        ? Number(cust.visitCount ?? cust.totalVisits)
+        : 0,
+      loyaltyPoints: Number.isFinite(Number(cust.loyaltyPoints)) ? Number(cust.loyaltyPoints) : 0,
+      totalSpentPaise,
+      totalSpent: paiseToRupees(totalSpentPaise),
+    });
+  }
+});
+
 // =============================================================================
 // STORAGE PERSISTENCE & LOCAL SETTINGS
 // =============================================================================
@@ -515,14 +586,47 @@ export async function getLocalRestaurantSettings() {
   return { ...DEFAULT_LOCAL_SETTINGS };
 }
 
-export async function saveLocalRestaurantSettings(settings = {}) {
+export async function saveLocalRestaurantSettings(settings = {}, options = {}) {
+  if (options?.actorRole && options.actorRole !== 'MANAGER') {
+    throw new Error('Permission denied: Only a POS Manager can modify restaurant settings.');
+  }
+
   const existing = await getLocalRestaurantSettings();
+  const nextGstEnabled = Boolean(
+    settings.gstEnabled !== undefined ? settings.gstEnabled : existing.gstEnabled
+  );
+  const normalizedGstin = String(
+    settings.gstin !== undefined ? settings.gstin : (existing.gstin || '')
+  )
+    .trim()
+    .toUpperCase();
+
+  if (nextGstEnabled && normalizedGstin && !/^[0-9A-Z]{15}$/.test(normalizedGstin)) {
+    throw new Error('GSTIN must be exactly 15 alphanumeric characters.');
+  }
+
+  const rawCgst = settings.cgstRate !== undefined ? Number(settings.cgstRate) : Number(existing.cgstRate || 0);
+  const rawSgst = settings.sgstRate !== undefined ? Number(settings.sgstRate) : Number(existing.sgstRate || 0);
+  if (!Number.isFinite(rawCgst) || rawCgst < 0 || rawCgst > 50 || !Number.isFinite(rawSgst) || rawSgst < 0 || rawSgst > 50) {
+    throw new Error('CGST and SGST rates must be valid percentages between 0 and 50.');
+  }
+
   const merged = {
     ...existing,
     ...settings,
-    gstEnabled: Boolean(settings.gstEnabled !== undefined ? settings.gstEnabled : existing.gstEnabled),
-    cgstRate: Number.isFinite(Number(settings.cgstRate)) ? Number(settings.cgstRate) : existing.cgstRate,
-    sgstRate: Number.isFinite(Number(settings.sgstRate)) ? Number(settings.sgstRate) : existing.sgstRate,
+    restaurantName: String(
+      settings.restaurantName !== undefined ? settings.restaurantName : (existing.restaurantName || '')
+    ).trim(),
+    tagline: String(settings.tagline !== undefined ? settings.tagline : (existing.tagline || '')).trim(),
+    address: String(settings.address !== undefined ? settings.address : (existing.address || '')).trim(),
+    phone: String(settings.phone !== undefined ? settings.phone : (existing.phone || '')).trim(),
+    footerText: String(
+      settings.footerText !== undefined ? settings.footerText : (existing.footerText || '')
+    ).trim(),
+    gstEnabled: nextGstEnabled,
+    gstin: normalizedGstin,
+    cgstRate: nextGstEnabled ? Math.round(rawCgst * 100) / 100 : 0,
+    sgstRate: nextGstEnabled ? Math.round(rawSgst * 100) / 100 : 0,
     updatedAt: Date.now(),
   };
 
@@ -1103,6 +1207,520 @@ export async function getOfflineLease(cashierId) {
 
 export async function clearOfflineLeases() {
   return await db.offlineAuthorization.filter((item) => item.cashierId !== 'cashier_pin').delete();
+}
+
+// =============================================================================
+// STANDALONE LOCAL CATALOG, CUSTOMER & STAFF CRUD (PHASE 6B)
+// =============================================================================
+
+function assertManagerPermission(options = {}, actionLabel = 'perform this action') {
+  if (options?.actorRole && options.actorRole !== 'MANAGER') {
+    throw new Error(`Permission denied: Only a POS Manager can ${actionLabel}.`);
+  }
+}
+
+export function normalizeIndianPhone(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits.slice(2);
+  }
+  return digits.slice(0, 10);
+}
+
+export function normalizeStaffUsername(raw) {
+  return String(raw || '').trim().toLowerCase();
+}
+
+export function toSafeStaffSummary(record) {
+  if (!record) return null;
+  return {
+    id: record.id,
+    username: record.username,
+    fullName: record.fullName,
+    role: record.role,
+    active: Boolean(record.active),
+    createdAt: record.createdAt || null,
+    updatedAt: record.updatedAt || null,
+    lastLoginAt: record.lastLoginAt || null,
+  };
+}
+
+// ---- Local Categories & Menu Items ----
+
+export async function getLocalCategories({ activeOnly = false } = {}) {
+  const [cats, items] = await Promise.all([
+    db.categories.toArray(),
+    db.menuItems.toArray(),
+  ]);
+
+  const countByCatId = new Map();
+  for (const item of items) {
+    if (item.active === false) continue;
+    const key = Number(item.categoryId);
+    countByCatId.set(key, (countByCatId.get(key) || 0) + 1);
+  }
+
+  return cats
+    .filter((c) => (!activeOnly || c.active !== false))
+    .map((c) => ({
+      ...c,
+      displayOrder: Number.isFinite(Number(c.displayOrder)) ? Number(c.displayOrder) : 0,
+      active: c.active !== false,
+      itemCount: countByCatId.get(Number(c.id)) || 0,
+    }))
+    .sort((a, b) => (a.displayOrder - b.displayOrder) || String(a.name || '').localeCompare(String(b.name || '')));
+}
+
+export async function getLocalMenuItems({ availableOnly = false, includeInactive = false } = {}) {
+  const [cats, items] = await Promise.all([
+    db.categories.toArray(),
+    db.menuItems.toArray(),
+  ]);
+  const catNameById = new Map(cats.map((c) => [Number(c.id), c.name]));
+
+  return items
+    .filter((item) => {
+      if (!includeInactive && item.active === false) return false;
+      const isAvail = item.available !== false && item.isAvailable !== false;
+      if (availableOnly && !isAvail) return false;
+      return true;
+    })
+    .map((item) => {
+      const pricePaise = Number.isInteger(item.pricePaise)
+        ? Math.max(0, item.pricePaise)
+        : Math.max(0, toPaise(item.price ?? 0));
+      return {
+        ...item,
+        pricePaise,
+        price: paiseToRupees(pricePaise),
+        veg: item.veg !== undefined ? Boolean(item.veg) : (item.isVeg !== undefined ? Boolean(item.isVeg) : true),
+        available: item.available !== false && item.isAvailable !== false,
+        active: item.active !== false,
+        categoryName: item.categoryName || catNameById.get(Number(item.categoryId)) || 'Uncategorized',
+      };
+    })
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+}
+
+export async function getLocalCatalog() {
+  const [categories, menuItems] = await Promise.all([
+    getLocalCategories({ activeOnly: false }),
+    getLocalMenuItems({ availableOnly: false, includeInactive: false }),
+  ]);
+  return {
+    categories,
+    menuItems,
+    isEmpty: categories.length === 0 && menuItems.length === 0,
+  };
+}
+
+export async function saveLocalCategory(payload = {}, options = {}) {
+  assertManagerPermission(options, 'manage categories');
+
+  const name = String(payload.name || '').trim();
+  if (!name) {
+    throw new Error('Category name is required.');
+  }
+
+  return await db.transaction('rw', db.categories, async () => {
+    const allCats = await db.categories.toArray();
+    const isEdit = payload.id !== undefined && payload.id !== null;
+    const existing = isEdit ? allCats.find((c) => Number(c.id) === Number(payload.id)) : null;
+
+    if (isEdit && !existing) {
+      throw new Error('Category not found.');
+    }
+
+    const duplicateName = allCats.find(
+      (c) => String(c.name || '').trim().toLowerCase() === name.toLowerCase() && Number(c.id) !== Number(existing?.id)
+    );
+    if (duplicateName) {
+      throw new Error(`Category '${name}' already exists.`);
+    }
+
+    const nextId = existing
+      ? existing.id
+      : allCats.reduce((max, c) => Math.max(max, Number(c.id) || 0), 0) + 1;
+
+    const record = {
+      ...(existing || {}),
+      id: nextId,
+      name,
+      hindiName: payload.hindiName !== undefined ? String(payload.hindiName || '').trim() : (existing?.hindiName || ''),
+      displayOrder: Number.isFinite(Number(payload.displayOrder))
+        ? Number(payload.displayOrder)
+        : (existing?.displayOrder ?? allCats.length + 1),
+      active: payload.active !== undefined ? Boolean(payload.active) : (existing?.active ?? true),
+      updatedAt: Date.now(),
+    };
+
+    await db.categories.put(record);
+    return record;
+  });
+}
+
+export async function deleteLocalCategory(categoryId, options = {}) {
+  assertManagerPermission(options, 'delete categories');
+
+  return await db.transaction('rw', db.categories, db.menuItems, async () => {
+    const numId = Number(categoryId);
+    const itemsInCategory = await db.menuItems.where('categoryId').equals(numId).count();
+    if (itemsInCategory > 0) {
+      throw new Error('Cannot delete category while menu items belong to it. Reassign or delete items first.');
+    }
+    await db.categories.delete(numId);
+    return { deletedId: numId };
+  });
+}
+
+export async function saveLocalMenuItem(payload = {}, options = {}) {
+  assertManagerPermission(options, 'manage menu items');
+
+  const name = String(payload.name || '').trim();
+  if (!name) {
+    throw new Error('Menu item name is required.');
+  }
+
+  const categoryId = Number(payload.categoryId);
+  if (!Number.isFinite(categoryId) || categoryId <= 0) {
+    throw new Error('Please select a valid category.');
+  }
+
+  const pricePaise = Number.isInteger(payload.pricePaise)
+    ? payload.pricePaise
+    : toPaise(payload.price);
+  if (!Number.isInteger(pricePaise) || pricePaise < 0) {
+    throw new Error('Price must be a valid non-negative amount.');
+  }
+
+  return await db.transaction('rw', db.categories, db.menuItems, async () => {
+    const category = await db.categories.get(categoryId);
+    if (!category) {
+      throw new Error('Selected category does not exist.');
+    }
+
+    const allItems = await db.menuItems.toArray();
+    const isEdit = payload.id !== undefined && payload.id !== null;
+    const existing = isEdit ? allItems.find((i) => Number(i.id) === Number(payload.id)) : null;
+    if (isEdit && !existing) {
+      throw new Error('Menu item not found.');
+    }
+
+    const nextId = existing
+      ? existing.id
+      : allItems.reduce((max, i) => Math.max(max, Number(i.id) || 0), 0) + 1;
+
+    const record = {
+      ...(existing || {}),
+      id: nextId,
+      categoryId,
+      categoryName: category.name,
+      name,
+      hindiName: payload.hindiName !== undefined ? String(payload.hindiName || '').trim() : (existing?.hindiName || ''),
+      description: payload.description !== undefined ? String(payload.description || '').trim() : (existing?.description || ''),
+      pricePaise,
+      price: paiseToRupees(pricePaise),
+      veg: payload.veg !== undefined ? Boolean(payload.veg) : (existing?.veg ?? true),
+      available: payload.available !== undefined ? Boolean(payload.available) : (existing?.available ?? true),
+      active: payload.active !== undefined ? Boolean(payload.active) : (existing?.active ?? true),
+      updatedAt: Date.now(),
+    };
+
+    await db.menuItems.put(record);
+    return record;
+  });
+}
+
+export async function toggleLocalMenuItemAvailability(itemId, available, options = {}) {
+  assertManagerPermission(options, 'toggle item availability');
+
+  return await db.transaction('rw', db.menuItems, async () => {
+    const existing = await db.menuItems.get(Number(itemId));
+    if (!existing) {
+      throw new Error('Menu item not found.');
+    }
+    const updated = {
+      ...existing,
+      available: Boolean(available),
+      updatedAt: Date.now(),
+    };
+    await db.menuItems.put(updated);
+    return updated;
+  });
+}
+
+export async function deleteLocalMenuItem(itemId, options = {}) {
+  assertManagerPermission(options, 'delete menu items');
+  const numId = Number(itemId);
+  await db.menuItems.delete(numId);
+  return { deletedId: numId };
+}
+
+// ---- Local Customers ----
+
+export async function getLocalCustomers(searchQuery = '') {
+  const all = await db.customers.toArray();
+  const q = String(searchQuery || '').trim().toLowerCase();
+
+  return all
+    .map((c) => {
+      const totalSpentPaise = Number.isInteger(c.totalSpentPaise)
+        ? Math.max(0, c.totalSpentPaise)
+        : Math.max(0, toPaise(c.totalSpent ?? 0));
+      return {
+        ...c,
+        totalSpentPaise,
+        totalSpent: paiseToRupees(totalSpentPaise),
+        visitCount: Number.isFinite(Number(c.visitCount ?? c.totalVisits))
+          ? Number(c.visitCount ?? c.totalVisits)
+          : 0,
+        loyaltyPoints: Number.isFinite(Number(c.loyaltyPoints)) ? Number(c.loyaltyPoints) : 0,
+      };
+    })
+    .filter((c) => {
+      if (!q) return true;
+      return (
+        String(c.name || '').toLowerCase().includes(q) ||
+        String(c.phone || '').includes(q)
+      );
+    })
+    .sort((a, b) => (Number(b.updatedAt || 0) - Number(a.updatedAt || 0)) || String(a.name || '').localeCompare(String(b.name || '')));
+}
+
+export async function lookupLocalCustomerByPhone(phone) {
+  const cleanPhone = normalizeIndianPhone(phone);
+  if (cleanPhone.length !== 10) return null;
+
+  const match = await db.customers.where('phone').equals(cleanPhone).first();
+  if (!match) return null;
+
+  const totalSpentPaise = Number.isInteger(match.totalSpentPaise)
+    ? Math.max(0, match.totalSpentPaise)
+    : Math.max(0, toPaise(match.totalSpent ?? 0));
+
+  return {
+    ...match,
+    totalSpentPaise,
+    totalSpent: paiseToRupees(totalSpentPaise),
+    visitCount: Number.isFinite(Number(match.visitCount ?? match.totalVisits))
+      ? Number(match.visitCount ?? match.totalVisits)
+      : 0,
+  };
+}
+
+export async function saveLocalCustomer(payload = {}) {
+  const name = String(payload.name || '').trim();
+  if (!name) {
+    throw new Error('Customer name is required.');
+  }
+
+  const phone = normalizeIndianPhone(payload.phone);
+  if (!/^\d{10}$/.test(phone)) {
+    throw new Error('Customer phone number must be 10 digits.');
+  }
+
+  return await db.transaction('rw', db.customers, async () => {
+    const allCustomers = await db.customers.toArray();
+    const isEdit = payload.id !== undefined && payload.id !== null;
+    const existing = isEdit ? allCustomers.find((c) => Number(c.id) === Number(payload.id)) : null;
+
+    if (isEdit && !existing) {
+      throw new Error('Customer not found.');
+    }
+
+    const duplicatePhone = allCustomers.find(
+      (c) => String(c.phone) === phone && Number(c.id) !== Number(existing?.id)
+    );
+    if (duplicatePhone) {
+      throw new Error(`A customer with phone '${phone}' already exists (${duplicatePhone.name}).`);
+    }
+
+    const totalSpentPaise = Number.isInteger(payload.totalSpentPaise)
+      ? Math.max(0, payload.totalSpentPaise)
+      : (existing && Number.isInteger(existing.totalSpentPaise)
+        ? existing.totalSpentPaise
+        : Math.max(0, toPaise(payload.totalSpent ?? existing?.totalSpent ?? 0)));
+
+    const nextId = existing
+      ? existing.id
+      : allCustomers.reduce((max, c) => Math.max(max, Number(c.id) || 0), 0) + 1;
+
+    const record = {
+      ...(existing || {}),
+      id: nextId,
+      name,
+      phone,
+      notes: payload.notes !== undefined ? String(payload.notes || '').trim() : (existing?.notes || ''),
+      visitCount: Number.isFinite(Number(payload.visitCount))
+        ? Math.max(0, Math.trunc(Number(payload.visitCount)))
+        : (existing?.visitCount ?? existing?.totalVisits ?? 0),
+      loyaltyPoints: Number.isFinite(Number(payload.loyaltyPoints))
+        ? Math.max(0, Math.trunc(Number(payload.loyaltyPoints)))
+        : (existing?.loyaltyPoints ?? 0),
+      totalSpentPaise,
+      totalSpent: paiseToRupees(totalSpentPaise),
+      createdAt: existing?.createdAt || Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    await db.customers.put(record);
+    return record;
+  });
+}
+
+export async function deleteLocalCustomer(customerId) {
+  const numId = Number(customerId);
+  await db.customers.delete(numId);
+  return { deletedId: numId };
+}
+
+// ---- Local Staff Store (Low-level persistence; PIN hashing handled via offlineAuth.js) ----
+
+export async function countLocalStaff() {
+  const all = await db.localStaff.toArray();
+  return {
+    total: all.length,
+    activeCount: all.filter((s) => s.active).length,
+    activeManagers: all.filter((s) => s.active && s.role === 'MANAGER').length,
+  };
+}
+
+export async function getLocalStaffList() {
+  const all = await db.localStaff.toArray();
+  return all
+    .sort((a, b) => (a.role === b.role ? String(a.fullName || '').localeCompare(String(b.fullName || '')) : a.role === 'MANAGER' ? -1 : 1))
+    .map(toSafeStaffSummary);
+}
+
+export async function getLocalStaffByIdForAuth(staffId) {
+  if (staffId === undefined || staffId === null) return null;
+  const numId = Number(staffId);
+  if (!Number.isFinite(numId)) return null;
+  return (await db.localStaff.get(numId)) || null;
+}
+
+export async function getLocalStaffByUsernameForAuth(username) {
+  const normalized = normalizeStaffUsername(username);
+  if (!normalized) return null;
+  return (await db.localStaff.where('username').equals(normalized).first()) || null;
+}
+
+export async function saveLocalStaffRecord(staffPayload = {}, options = {}) {
+  if (options?.requireManagerPermission !== false && !options?.isInitialSetup) {
+    assertManagerPermission(options, 'manage POS staff accounts');
+  }
+
+  const username = normalizeStaffUsername(staffPayload.username);
+  if (!username || !/^[a-z0-9._-]{2,32}$/.test(username)) {
+    throw new Error('Username must be 2 to 32 lowercase letters, numbers, dots, underscores, or hyphens.');
+  }
+
+  const fullName = String(staffPayload.fullName || '').trim();
+  if (!fullName) {
+    throw new Error('Staff full name is required.');
+  }
+
+  const role = staffPayload.role === 'MANAGER' ? 'MANAGER' : (staffPayload.role === 'CASHIER' ? 'CASHIER' : null);
+  if (!role) {
+    throw new Error('Role must be MANAGER or CASHIER.');
+  }
+
+  const now = Date.now();
+
+  return await db.transaction('rw', db.localStaff, async () => {
+    const allStaff = await db.localStaff.toArray();
+    const isEdit = staffPayload.id !== undefined && staffPayload.id !== null;
+    const existing = isEdit ? allStaff.find((s) => Number(s.id) === Number(staffPayload.id)) : null;
+
+    if (isEdit && !existing) {
+      throw new Error('Staff account not found.');
+    }
+
+    const duplicateUsername = allStaff.find(
+      (s) => s.username === username && Number(s.id) !== Number(existing?.id)
+    );
+    if (duplicateUsername) {
+      throw new Error(`Username '${username}' is already taken.`);
+    }
+
+    const nextActive = staffPayload.active !== undefined
+      ? Boolean(staffPayload.active)
+      : (existing ? Boolean(existing.active) : true);
+
+    if (existing) {
+      const otherActiveManagers = allStaff.filter(
+        (s) => Number(s.id) !== Number(existing.id) && s.active && s.role === 'MANAGER'
+      ).length;
+      if (existing.role === 'MANAGER' && existing.active && (role !== 'MANAGER' || !nextActive) && otherActiveManagers === 0) {
+        throw new Error('Cannot disable or demote the last active POS Manager.');
+      }
+      if (options?.actorId && Number(options.actorId) === Number(existing.id) && !nextActive) {
+        throw new Error('You cannot disable your own currently signed-in account.');
+      }
+    }
+
+    const pinSaltHex = staffPayload.pinSaltHex || existing?.pinSaltHex;
+    const pinHashHex = staffPayload.pinHashHex || existing?.pinHashHex;
+    if (!pinSaltHex || !pinHashHex) {
+      throw new Error('Hashed PIN credentials are required.');
+    }
+
+    const record = {
+      ...(existing || {}),
+      username,
+      fullName,
+      role,
+      active: nextActive,
+      pinSaltHex,
+      pinHashHex,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+      lastLoginAt: existing?.lastLoginAt ?? null,
+    };
+
+    // Never allow plaintext pin keys on the persisted record
+    delete record.pin;
+
+    if (existing) {
+      await db.localStaff.put(record);
+      return toSafeStaffSummary(record);
+    } else {
+      const id = await db.localStaff.add(record);
+      return toSafeStaffSummary({ ...record, id });
+    }
+  });
+}
+
+export async function recordLocalStaffLogin(staffId) {
+  const numId = Number(staffId);
+  if (!Number.isFinite(numId)) return;
+  await db.localStaff.update(numId, { lastLoginAt: Date.now() });
+}
+
+export async function deleteLocalStaffRecord(staffId, options = {}) {
+  assertManagerPermission(options, 'delete POS staff accounts');
+  const numId = Number(staffId);
+
+  return await db.transaction('rw', db.localStaff, async () => {
+    const allStaff = await db.localStaff.toArray();
+    const target = allStaff.find((s) => Number(s.id) === numId);
+    if (!target) {
+      throw new Error('Staff account not found.');
+    }
+    if (options?.actorId && Number(options.actorId) === numId) {
+      throw new Error('You cannot delete your own active account.');
+    }
+    if (target.role === 'MANAGER' && target.active) {
+      const otherActiveManagers = allStaff.filter(
+        (s) => Number(s.id) !== numId && s.active && s.role === 'MANAGER'
+      ).length;
+      if (otherActiveManagers === 0) {
+        throw new Error('Cannot delete the last active POS Manager.');
+      }
+    }
+    await db.localStaff.delete(numId);
+    return { deletedId: numId };
+  });
 }
 
 // =============================================================================

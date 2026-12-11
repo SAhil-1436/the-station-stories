@@ -18,7 +18,7 @@ import {
   Lock,
   WifiOff,
 } from 'lucide-react';
-import useAuth from '../../hooks/useAuth';
+import { usePosAuth } from '../../contexts/PosAuthContext';
 import * as posApi from '../../services/posApi';
 import {
   SUBMISSION_LIFECYCLE,
@@ -30,14 +30,11 @@ import {
   generateIdempotencyKey,
 } from '../../utils/submissionLifecycle';
 import {
-  posDb,
   createLocalBill,
   getRegisteredDevice,
-  getOfflineLease,
   getLocalRestaurantSettings,
   toPaise,
 } from '../../db/posDatabase';
-import { getActiveOfflineLease } from '../../utils/offlineAuth';
 
 /**
  * POS Checkout & Payment Finalization Modal (Phase 5.3 Correction + Phase 5.4 Offline PWA)
@@ -71,7 +68,7 @@ export default function PosCheckoutModal({
   onBillSuccess,
   isOffline = false,
 }) {
-  const { user, isAdmin, isCashier } = useAuth();
+  const { staff } = usePosAuth();
 
   // Payment Method: 'CASH' | 'UPI' | 'CARD' (SPLIT explicitly excluded)
   const [paymentMethod, setPaymentMethod] = useState('CASH');
@@ -229,17 +226,8 @@ export default function PosCheckoutModal({
 
       try {
         const device = await getRegisteredDevice();
-        if (!device || device.isRevoked) {
-          throw new Error('This terminal is not enrolled as a registered POS device or has been revoked.');
-        }
-
-        const leaseVerification = await getActiveOfflineLease(device.deviceId, user?.id);
-        if (!leaseVerification.active) {
-          throw new Error(
-            leaseVerification.reason
-              ? `Offline authorization failed: ${leaseVerification.reason}. Connect online to renew your 24-hour cashier lease.`
-              : 'Offline lease is missing, expired, or invalid. Connect online to renew your 24-hour cashier lease.'
-          );
+        if (device && device.isRevoked) {
+          throw new Error('This terminal has been marked as revoked.');
         }
 
         const localSettings = await getLocalRestaurantSettings();
@@ -247,9 +235,9 @@ export default function PosCheckoutModal({
 
         const localBill = await createLocalBill({
           clientUuid: keyToUse,
-          deviceId: device.deviceId,
-          cashierId: user?.id,
-          cashierName: user?.username || user?.fullName || 'Cashier',
+          deviceId: device?.deviceId || 'LOCAL-COUNTER-1',
+          cashierId: staff?.id ?? null,
+          cashierName: staff?.fullName || staff?.username || 'Cashier',
           orderType: orderType,
           cabinTableRef: orderType === 'DINE_IN' ? cabinTableRef.trim() : null,
           customerPhone: customerPhone.trim() ? customerPhone.trim() : null,

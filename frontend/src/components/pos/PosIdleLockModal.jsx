@@ -2,142 +2,72 @@ import React, { useState, useEffect } from 'react';
 import {
   Lock,
   Unlock,
-  KeyRound,
   AlertTriangle,
-  CheckCircle2,
   Loader2,
-  ShieldAlert,
+  LogOut,
 } from 'lucide-react';
-import { posDb } from '../../db/posDatabase';
-import { hashPin, verifyPin } from '../../utils/offlineAuth';
+import { usePosAuth } from '../../contexts/PosAuthContext';
 
 /**
- * POS Idle Lock & Cashier PIN Unlock Screen (Phase 5.4 Offline Security)
- * 
+ * POS Idle Lock & Local Staff PIN Unlock Screen (Phase 6B Standalone POS)
+ *
  * Features:
- * - 5-minute inactivity auto-lock
- * - 4-to-6 digit cashier PIN unlock
- * - PBKDF2-SHA256 hash verification (100,000 iterations, 16-byte random salt)
- * - Safe initial PIN enrollment if no local PIN exists
+ * - 5-minute inactivity auto-lock or manual lock
+ * - Verifies PIN directly against the active IndexedDB localStaff record via PBKDF2-SHA256
+ * - Supports "Switch Operator / Logout" cleanly without exposing another cashier's session
  */
 export default function PosIdleLockModal({
   isLocked,
   onUnlock,
+  onSwitchUser,
   cashierName = 'Counter Staff',
-  cashierId = null,
 }) {
+  const { staff, verifyCurrentStaffPin, logout } = usePosAuth();
   const [pin, setPin] = useState('');
-  const [hasStoredPin, setHasStoredPin] = useState(true);
-  const [isSettingPin, setIsSettingPin] = useState(false);
-  const [confirmPin, setConfirmPin] = useState('');
   const [error, setError] = useState(null);
   const [verifying, setVerifying] = useState(false);
   const [attempts, setAttempts] = useState(0);
 
-  // Check if PIN has been configured in IndexedDB
   useEffect(() => {
-    async function checkPinStatus() {
-      try {
-        const stored = await posDb.offlineAuthorization.get('cashier_pin');
-        if (!stored || !stored.hashHex || !stored.saltHex) {
-          setHasStoredPin(false);
-          setIsSettingPin(true);
-        } else {
-          setHasStoredPin(true);
-          setIsSettingPin(false);
-        }
-      } catch (err) {
-        console.error('Error checking stored PIN:', err);
-      }
-    }
     if (isLocked) {
       setPin('');
-      setConfirmPin('');
       setError(null);
-      checkPinStatus();
     }
   }, [isLocked]);
 
   if (!isLocked) return null;
 
+  const displayName = staff?.fullName || staff?.username || cashierName;
+
   const handleDigit = (digit) => {
-    if (isSettingPin && pin.length >= 6) {
-      if (confirmPin.length < 6) {
-        setConfirmPin((prev) => prev + digit);
-      }
-      return;
-    }
-    if (pin.length < 6) {
+    if (pin.length < 8) {
       setPin((prev) => prev + digit);
+      setError(null);
     }
   };
 
   const handleBackspace = () => {
-    if (isSettingPin && confirmPin.length > 0) {
-      setConfirmPin((prev) => prev.slice(0, -1));
-      return;
-    }
     setPin((prev) => prev.slice(0, -1));
   };
 
   const handleClear = () => {
     setPin('');
-    setConfirmPin('');
     setError(null);
   };
 
-  // Set new PIN
-  const handleSaveNewPin = async () => {
-    if (pin.length < 4 || pin.length > 6) {
-      setError('PIN must be 4 to 6 digits long.');
-      return;
-    }
-    if (pin !== confirmPin) {
-      setError('PIN and Confirmation PIN do not match.');
-      setConfirmPin('');
-      return;
-    }
-
-    setVerifying(true);
-    setError(null);
-    try {
-      const { saltHex, hashHex } = await hashPin(pin);
-      await posDb.offlineAuthorization.put({
-        cashierId: 'cashier_pin',
-        saltHex,
-        hashHex,
-        updatedAt: new Date().toISOString(),
-      });
-      setHasStoredPin(true);
-      setIsSettingPin(false);
-      onUnlock();
-    } catch (err) {
-      setError(err.message || 'Failed to save local security PIN.');
-    } finally {
-      setVerifying(false);
-    }
-  };
-
-  // Verify entered PIN
   const handleVerifyPin = async () => {
     if (pin.length < 4) {
-      setError('Please enter your full 4-digit PIN.');
+      setError('Please enter your 4 to 8 digit security PIN.');
       return;
     }
 
     setVerifying(true);
     setError(null);
     try {
-      const stored = await posDb.offlineAuthorization.get('cashier_pin');
-      if (!stored) {
-        setIsSettingPin(true);
-        setVerifying(false);
-        return;
-      }
-
-      const isValid = await verifyPin(pin, stored.saltHex, stored.hashHex);
-      if (isValid) {
+      const res = await verifyCurrentStaffPin(pin);
+      if (res.valid) {
         setAttempts(0);
+        setPin('');
         onUnlock();
       } else {
         const nextAttempts = attempts + 1;
@@ -145,14 +75,22 @@ export default function PosIdleLockModal({
         setPin('');
         setError(
           nextAttempts >= 5
-            ? 'Too many incorrect attempts. Please verify cashier credentials.'
-            : 'Incorrect security PIN. Please try again.'
+            ? 'Too many incorrect attempts. Please verify your PIN or switch operator.'
+            : res.reason || 'Incorrect security PIN. Please try again.'
         );
       }
     } catch (err) {
-      setError('Error verifying PIN: ' + err.message);
+      setError('Error verifying PIN: ' + (err.message || 'Unknown error'));
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const handleSwitchOperator = () => {
+    if (typeof onSwitchUser === 'function') {
+      onSwitchUser();
+    } else {
+      logout();
     }
   };
 
@@ -170,61 +108,29 @@ export default function PosIdleLockModal({
 
         <div>
           <h2 className="font-serif font-bold text-xl text-plum-royal">
-            {isSettingPin ? 'Set Cashier Security PIN' : 'POS Terminal Locked'}
+            POS Terminal Locked
           </h2>
           <p className="text-xs text-body-muted mt-1">
-            {isSettingPin
-              ? 'Create a 4-to-6 digit local PIN to protect offline counter billing'
-              : `Inactivity security lock • Cashier: ${cashierName}`}
+            Security lock • Operator: <strong className="text-plum-royal">{displayName}</strong>
+            {staff?.role && <span className="ml-1 text-[10px] uppercase font-mono">({staff.role})</span>}
           </p>
         </div>
 
         {/* PIN Dots Display */}
-        <div className="py-2 space-y-2">
-          {isSettingPin ? (
-            <div className="space-y-2 text-left">
-              <div>
-                <label className="text-[11px] font-semibold text-body-muted block">Enter New PIN (4-6 digits):</label>
-                <div className="flex justify-center gap-2 py-1.5 bg-lavender-50 rounded-xl border border-lavender-200">
-                  {[...Array(6)].map((_, i) => (
-                    <span
-                      key={i}
-                      className={`w-3 h-3 rounded-full border transition-all ${
-                        i < pin.length ? 'bg-plum-royal border-plum-royal' : 'bg-white border-lavender-300'
-                      }`}
-                    />
-                  ))}
-                </div>
-              </div>
-
-              {pin.length >= 4 && (
-                <div>
-                  <label className="text-[11px] font-semibold text-body-muted block">Confirm PIN:</label>
-                  <div className="flex justify-center gap-2 py-1.5 bg-lavender-50 rounded-xl border border-lavender-200">
-                    {[...Array(6)].map((_, i) => (
-                      <span
-                        key={i}
-                        className={`w-3 h-3 rounded-full border transition-all ${
-                          i < confirmPin.length ? 'bg-plum-royal border-plum-royal' : 'bg-white border-lavender-300'
-                        }`}
-                      />
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="flex justify-center gap-2.5 py-2">
-              {[...Array(6)].map((_, i) => (
-                <span
-                  key={i}
-                  className={`w-3.5 h-3.5 rounded-full border transition-all ${
-                    i < pin.length ? 'bg-plum-royal border-plum-royal scale-110' : 'bg-lavender-100 border-lavender-300'
-                  }`}
-                />
-              ))}
-            </div>
-          )}
+        <div className="py-2">
+          <div className="flex justify-center gap-2 py-2">
+            {[...Array(6)].map((_, i) => (
+              <span
+                key={i}
+                className={`w-3.5 h-3.5 rounded-full border transition-all ${
+                  i < pin.length ? 'bg-plum-royal border-plum-royal scale-110' : 'bg-lavender-100 border-lavender-300'
+                }`}
+              />
+            ))}
+            {pin.length > 6 && (
+              <span className="text-xs font-mono font-bold text-plum-royal">+{pin.length - 6}</span>
+            )}
+          </div>
         </div>
 
         {error && (
@@ -234,7 +140,7 @@ export default function PosIdleLockModal({
           </div>
         )}
 
-        {/* Numeric Keypad (0-9, Backspace, Clear) */}
+        {/* Numeric Keypad */}
         <div className="grid grid-cols-3 gap-2 py-1 max-w-[240px] mx-auto">
           {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((num) => (
             <button
@@ -272,47 +178,35 @@ export default function PosIdleLockModal({
           </button>
         </div>
 
-        {/* Action Button */}
-        <div className="pt-2">
-          {isSettingPin ? (
-            <button
-              type="button"
-              disabled={verifying || pin.length < 4 || confirmPin.length < 4}
-              onClick={handleSaveNewPin}
-              className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-full bg-plum-royal hover:bg-plum-dark text-white font-semibold text-xs shadow-soft transition-all disabled:opacity-50 active:scale-95 cursor-pointer"
-            >
-              {verifying ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin text-gold" />
-                  <span>Deriving Key Material...</span>
-                </>
-              ) : (
-                <>
-                  <KeyRound className="w-4 h-4 text-gold" />
-                  <span>Save PIN & Unlock Terminal</span>
-                </>
-              )}
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={verifying || pin.length < 4}
-              onClick={handleVerifyPin}
-              className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-full bg-plum-royal hover:bg-plum-dark text-white font-semibold text-xs shadow-soft transition-all disabled:opacity-50 active:scale-95 cursor-pointer"
-            >
-              {verifying ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin text-gold" />
-                  <span>Verifying PIN...</span>
-                </>
-              ) : (
-                <>
-                  <Unlock className="w-4 h-4 text-gold" />
-                  <span>Unlock Terminal</span>
-                </>
-              )}
-            </button>
-          )}
+        {/* Actions */}
+        <div className="pt-2 space-y-2">
+          <button
+            type="button"
+            disabled={verifying || pin.length < 4}
+            onClick={handleVerifyPin}
+            className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-full bg-plum-royal hover:bg-plum-dark text-white font-semibold text-xs shadow-soft transition-all disabled:opacity-50 active:scale-95 cursor-pointer"
+          >
+            {verifying ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin text-gold" />
+                <span>Verifying PIN...</span>
+              </>
+            ) : (
+              <>
+                <Unlock className="w-4 h-4 text-gold" />
+                <span>Unlock Terminal</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSwitchOperator}
+            className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-full bg-lavender-50 hover:bg-lavender-100 text-plum-royal font-semibold text-xs border border-lavender-200 transition-colors cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5 text-plum-royal" />
+            <span>Switch Operator / Logout</span>
+          </button>
         </div>
       </div>
     </div>

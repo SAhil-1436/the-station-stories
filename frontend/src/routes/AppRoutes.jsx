@@ -1,5 +1,5 @@
 import React from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route, Navigate, Outlet } from 'react-router-dom';
 
 // Layouts
 import CustomerLayout from '../layouts/CustomerLayout';
@@ -17,6 +17,7 @@ import PublicInvoicePage from '../pages/customer/PublicInvoicePage';
 
 import ProtectedRoute from './ProtectedRoute';
 import PosProtectedRoute from './PosProtectedRoute';
+import { PosAuthProvider } from '../contexts/PosAuthContext';
 
 // Admin Pages
 import AdminLoginPage from '../pages/admin/AdminLoginPage';
@@ -29,8 +30,9 @@ import ReportsPage from '../pages/admin/ReportsPage';
 import SettingsPage from '../pages/admin/SettingsPage';
 import AuditLogsPage from '../pages/admin/AuditLogsPage';
 
-// POS Placeholder
+// Standalone POS Pages
 import PosPage from '../pages/pos/PosPage';
+import PosLoginPage from '../pages/pos/PosLoginPage';
 
 export default function AppRoutes() {
   return (
@@ -46,16 +48,25 @@ export default function AppRoutes() {
         <Route path="bill/view/:uuid" element={<PublicInvoicePage />} />
       </Route>
 
-      {/* POS Terminal Counter Routes (Phase 5.2 Protected: ROLE_ADMIN, ROLE_CASHIER) */}
+      {/* Standalone Local-First POS Routes (Isolated from Admin Auth & Public Site) */}
       <Route
         path="/pos"
         element={
-          <PosProtectedRoute>
-            <PosLayout />
-          </PosProtectedRoute>
+          <PosAuthProvider>
+            <Outlet />
+          </PosAuthProvider>
         }
       >
-        <Route index element={<PosPage />} />
+        <Route path="login" element={<PosLoginPage />} />
+        <Route
+          element={
+            <PosProtectedRoute>
+              <PosLayout />
+            </PosProtectedRoute>
+          }
+        >
+          <Route index element={<PosPage />} />
+        </Route>
       </Route>
 
       {/* Admin Public Route (Login) */}

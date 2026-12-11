@@ -2,7 +2,7 @@
 
 **Repository:** `SAhil-1436/the-station-stories` (`main` branch)  
 **Prerequisite:** Phase 6A — Local Data Layer Foundation (`feb53ac`)  
-**Status:** Planned (awaiting user approval before implementation)
+**Status:** Implemented & Verified (see [PHASE_6B.md](./PHASE_6B.md); revised per approval rule to omit any auto-seeding from `menuData.js`)
 
 ---
 
@@ -14,7 +14,7 @@ Convert `/pos` into a fully standalone local-first POS application backed by Ind
 1. **Separate Local POS Entry & Authentication Flow (`/pos/login`):** Dedicated counter entry point isolated from `/admin/login` and Admin/Customer routing, including first-run local Manager setup when no local accounts exist.
 2. **Local Cashier / Staff Authentication:** Dedicated `PosAuthContext` using IndexedDB `localStaff` records (salted PBKDF2 / Web Crypto PIN/passcode hashes via `crypto.subtle`) and session state (`tss_pos_local_session`), decoupled from backend JWT expiry and `/api/v1/auth/me`.
 3. **Local Settings Management:** Manager UI to configure restaurant name, tagline, address, phone, footer text, GST toggle, GSTIN (15-char uppercase validation), CGST/SGST rates, stored in IndexedDB `appSettings` with clear "Not configured" handling when blank (no fake business info).
-4. **Local Menu / Catalog Management:** Manager UI to create, edit, toggle availability (86 items), deactivate, and manage categories and menu items directly in IndexedDB `categories` and `menuItems` (integer paise source of truth via `toPaise()`/`paiseToRupees()`). Automatic initial catalog bootstrap from existing local starter catalog (`src/data/menuData.js`) when empty.
+4. **Local Menu / Catalog Management:** Manager UI to create, edit, toggle availability (86 items), and manage categories and menu items directly in IndexedDB `categories` and `menuItems` (integer paise source of truth via `toPaise()`/`paiseToRupees()`). Starts cleanly empty without auto-seeding fake or representative data from `src/data/menuData.js`.
 5. **Local Customer Management:** Manager/Cashier UI to browse, search, add, edit, and attach local customers in IndexedDB `customers` (10-digit normalized Indian phone lookup replacing backend `/pos/customers`).
 6. **Local Staff Management:** Manager UI to create local `MANAGER` and `CASHIER` accounts, reset PINs, and toggle active status in `localStaff` while preventing deactivation of the final active Manager.
 7. **IndexedDB / Dexie Source of Truth:** All POS boot, catalog, customer lookup, idle lock screen verification, settings, and operator identity flows read/write Dexie directly.
@@ -39,27 +39,29 @@ Convert `/pos` into a fully standalone local-first POS application backed by Ind
 ## 3. Proposed Technical Design (For Review Prior to Coding)
 
 ### Planned Files to Modify / Create
-- `frontend/src/db/posDatabase.js` *(Modify)*:
-  - Dexie `v4` schema upgrade adding `localStaff: '++id, &username, role, active, createdAt'`, preserving `v1–v3` and `.upgrade(tx)` compatibility (`pricePaise` backfill on cached `menuItems`).
-  - Helper functions for staff PIN hashing/verification, staff CRUD, catalog/category CRUD + `ensureLocalCatalogInitialized()`, customer CRUD + `lookupLocalCustomerByPhone()`.
-- `frontend/src/contexts/PosAuthContext.jsx` *(Create)*:
-  - Standalone local session provider (`loginWithPin`, `setupInitialOwner`, `switchOperator`, `logout`, `unlockIdlePin`) backed strictly by `db.localStaff` + `localStorage` (`tss_pos_local_session`).
-- `frontend/src/pages/pos/PosLoginPage.jsx` *(Create)*:
-  - `/pos/login` route handling first-run local Manager setup and subsequent PIN/operator sign-in cleanly inside the existing Royal Plum / Warm Ivory / Champagne Gold design system.
-- `frontend/src/routes/PosProtectedRoute.jsx` & `frontend/src/routes/AppRoutes.jsx` *(Modify)*:
-  - Guard `/pos` with `usePosAuth()` redirecting unauthenticated users to `/pos/login` (leaving `/admin/*` and `ProtectedRoute` untouched).
-- `frontend/src/layouts/PosLayout.jsx` *(Modify)*:
-  - Read active staff identity from `usePosAuth()`, remove navigation links coupling POS to `/admin` or `/`, and open POS Management / Settings / Logout actions cleanly.
-- `frontend/src/components/pos/PosIdleLockModal.jsx` *(Modify)*:
-  - Verify counter unlock PINs against `usePosAuth()` / `localStaff` instead of legacy `offlineAuthorization.get('cashier_pin')`, plus offer Switch Operator.
-- `frontend/src/components/pos/PosManagementModal.jsx` *(Create)*:
-  - In-POS management modal with 4 tabs (Menu & Categories, Customers, Staff & PINs — Manager only, Store Settings — Manager only), leaving `/admin/*` untouched.
-- `frontend/src/pages/pos/PosPage.jsx` *(Modify)*:
-  - Load categories/menu directly from IndexedDB (seeding starter catalog only when empty), use local IndexedDB customer lookup, use local management modal triggers, and stop automatic online backend `syncEngine.start()` / `initDeviceAndLease()` on mount.
-- `frontend/src/components/pos/PosCheckoutModal.jsx` *(Minimal Phase 6B Compatibility Edit)*:
-  - Read operator identity from `usePosAuth()` and allow standalone offline billing without failing on missing backend device/RSA lease when running disconnected, deferring full billing overhaul to Phase 6C.
-- `frontend/test-phase-6b.mjs` *(Create)*:
-  - Automated Node + real browser IndexedDB tests covering `v3 → v4` migration, first-run owner setup, PIN hashing & auth, role gating, settings/menu/customer/staff CRUD, integer-paise enforcement, and offline counter login without backend connectivity.
+- `frontend/src/db/posDatabase.js` *(Modified)*:
+  - Dexie `v4` schema upgrade adding `localStaff: '++id, &username, role, active, createdAt'`, preserving `v1–v3` and `.upgrade(tx)` compatibility (`pricePaise` backfill on cached `menuItems`, customer phone/paise normalization).
+  - Helpers for local settings, catalog/category CRUD, customer CRUD + `lookupLocalCustomerByPhone()`, and low-level `localStaff` persistence.
+- `frontend/src/utils/offlineAuth.js` *(Modified)*:
+  - Added standalone local authentication orchestration (`setupFirstLocalManager`, `saveLocalStaffWithPin`, `authenticateLocalStaff`, `verifyLocalStaffPinById`, `verifyStoredPosSession`) reusing existing PBKDF2 `hashPin`/`verifyPin` utilities.
+- `frontend/src/contexts/PosAuthContext.jsx` *(Created)*:
+  - Standalone local session provider (`setupInitialManager`, `login`, `logout`, `verifyCurrentStaffPin`, `refreshStaffSession`) backed strictly by `db.localStaff` + `localStorage` (`tss_pos_local_session`).
+- `frontend/src/pages/pos/PosLoginPage.jsx` *(Created)*:
+  - `/pos/login` route handling first-run local Manager setup and subsequent PIN/operator sign-in inside the existing Royal Plum / Warm Ivory / Champagne Gold design system.
+- `frontend/src/routes/PosProtectedRoute.jsx` & `frontend/src/routes/AppRoutes.jsx` *(Modified)*:
+  - Guard `/pos` with `usePosAuth()` redirecting unauthenticated users to `/pos/login` (leaving `/admin/*`, `/`, `AuthContext`, and `ProtectedRoute` untouched).
+- `frontend/src/layouts/PosLayout.jsx` *(Modified)*:
+  - Reads active staff identity from `usePosAuth()`, removes Admin navigation/auth dependencies, and supports Switch User / Logout to `/pos/login`.
+- `frontend/src/components/pos/PosIdleLockModal.jsx` *(Modified)*:
+  - Verifies counter unlock PINs against the active `localStaff` record via `verifyCurrentStaffPin()` and supports Switch Operator / Logout.
+- `frontend/src/components/pos/PosManagementModal.jsx` *(Created)*:
+  - In-POS management modal with 4 role-gated tabs (Menu & Categories, Customers, Staff & PINs — Manager only, Store Settings — Manager only).
+- `frontend/src/pages/pos/PosPage.jsx` *(Modified)*:
+  - Reads catalog and customers strictly from IndexedDB with zero auto-seeding and disconnects automatic backend `syncEngine.start()` / `initDeviceAndLease()` on mount.
+- `frontend/src/components/pos/PosCheckoutModal.jsx` *(Modified — Minimal Phase 6B Compatibility Edit)*:
+  - Reads operator identity from `usePosAuth()` and permits local offline billing without requiring backend device enrollment or RSA lease.
+- `frontend/test-phase-6b.mjs` *(Created)*:
+  - Automated Chromium + IndexedDB + DOM routing tests (`33 PASSED, 0 FAILED`).
 
 ### Key Risks & Mitigations
 - **Web Crypto `crypto.subtle` Context:** `crypto.subtle` requires a secure context (`https:` or `localhost` / `127.0.0.1`). Counter installations on localhost PWA or HTTPS work natively; documented clearly for Mac/Windows rollout.
@@ -68,13 +70,13 @@ Convert `/pos` into a fully standalone local-first POS application backed by Ind
 
 ---
 
-## 4. Phase 6B Workflow & Approval Gate
+## 4. Phase 6B Workflow & Completion Status
 
-1. Inspect existing Phase 6A implementation and auth/route/component coupling *(Done)*.
-2. Present Phase 6B implementation plan *(this document + summary response)*.
-3. **STOP and wait for explicit user approval.**
-4. After approval, implement Phase 6B only.
-5. Add comprehensive automated tests covering critical local-first paths.
-6. Run `node frontend/test-phase-6a.mjs`, `node frontend/test-phase-6b.mjs`, and `npm run build`.
-7. Report exact files/functions modified, exact test counts, build output, and remaining risks.
+1. Inspect existing Phase 6A implementation and auth/route/component coupling *(Completed)*.
+2. Present Phase 6B implementation plan *(Completed & Approved)*.
+3. **WAIT for explicit user approval** *(Approved)*.
+4. Implement Phase 6B only *(Completed)*.
+5. Add comprehensive automated tests covering critical local-first paths *(Completed: `frontend/test-phase-6b.mjs`)*.
+6. Run `node frontend/test-phase-6a.mjs`, `node frontend/test-phase-6b.mjs`, and `npm run build` *(Completed: 58/58 and 33/33 passed; build green)*.
+7. Document implemented changes, exact files/functions, test outputs, and remaining risks in `docs/pos/PHASE_6B.md` *(Completed)*.
 8. **STOP and wait for user approval before starting Phase 6C.**

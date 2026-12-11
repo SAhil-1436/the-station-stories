@@ -7,7 +7,17 @@
  * 3. 24-hour lease freshness, timestamp validation, and device/cashier binding.
  */
 
-import { posDb, getOfflineLease, getRegisteredDevice } from '../db/posDatabase.js';
+import {
+  posDb,
+  getOfflineLease,
+  getRegisteredDevice,
+  countLocalStaff,
+  getLocalStaffByIdForAuth,
+  getLocalStaffByUsernameForAuth,
+  saveLocalStaffRecord,
+  recordLocalStaffLogin,
+  toSafeStaffSummary,
+} from '../db/posDatabase.js';
 
 /**
  * Converts ArrayBuffer / Uint8Array to Hex string
@@ -366,4 +376,142 @@ export async function getActiveOfflineLease(deviceId, cashierId) {
     console.error('Error checking active offline lease:', err);
     return { active: false, reason: err.message };
   }
+}
+
+// =============================================================================
+// STANDALONE LOCAL STAFF AUTHENTICATION (PHASE 6B)
+// Uses existing PBKDF2 hashPin() & verifyPin() with IndexedDB localStaff store
+// =============================================================================
+
+export const POS_LOCAL_SESSION_KEY = 'tss_pos_local_session';
+
+/**
+ * Validates that a PIN is 4 to 8 characters (digits recommended for counter keypads).
+ */
+export function validateStaffPinFormat(pin) {
+  const s = String(pin ?? '');
+  if (!/^[0-9]{4,8}$/.test(s)) {
+    throw new Error('PIN must be 4 to 8 numeric digits.');
+  }
+  return s;
+}
+
+/**
+ * First-time local Manager setup when zero local staff accounts exist.
+ * Refuses to run once an active Manager already exists.
+ */
+export async function setupFirstLocalManager({ username, fullName, pin }) {
+  const counts = await countLocalStaff();
+  if (counts.total > 0) {
+    throw new Error('POS terminal is already initialized with local staff accounts. Please sign in.');
+  }
+
+  const validPin = validateStaffPinFormat(pin);
+  const { saltHex, hashHex } = await hashPin(validPin);
+
+  return await saveLocalStaffRecord(
+    {
+      username,
+      fullName,
+      role: 'MANAGER',
+      active: true,
+      pinSaltHex: saltHex,
+      pinHashHex: hashHex,
+    },
+    { isInitialSetup: true }
+  );
+}
+
+/**
+ * Creates or updates a local POS staff member (Manager/Cashier) using PBKDF2 PIN hashing.
+ * Requires actorRole === 'MANAGER' unless overridden explicitly by an authorized manager context.
+ */
+export async function saveLocalStaffWithPin(staffPayload = {}, options = {}) {
+  let pinCreds = {};
+  if (staffPayload.pin !== undefined && staffPayload.pin !== null && String(staffPayload.pin).trim() !== '') {
+    const validPin = validateStaffPinFormat(staffPayload.pin);
+    const { saltHex, hashHex } = await hashPin(validPin);
+    pinCreds = { pinSaltHex: saltHex, pinHashHex: hashHex };
+  } else if (!staffPayload.id) {
+    throw new Error('A 4 to 8 digit PIN is required for new staff accounts.');
+  }
+
+  const cleanPayload = { ...staffPayload, ...pinCreds };
+  delete cleanPayload.pin;
+
+  return await saveLocalStaffRecord(cleanPayload, options);
+}
+
+/**
+ * Authenticates a local POS staff member against IndexedDB localStaff using PBKDF2 PIN verification.
+ * Explicitly rejects disabled accounts and incorrect PINs.
+ */
+export async function authenticateLocalStaff({ username, pin }) {
+  const record = await getLocalStaffByUsernameForAuth(username);
+  if (!record) {
+    return { authenticated: false, reason: 'Invalid username or PIN.' };
+  }
+  if (!record.active) {
+    return {
+      authenticated: false,
+      reason: 'This staff account is disabled. Contact a POS Manager.',
+    };
+  }
+  if (record.role !== 'MANAGER' && record.role !== 'CASHIER') {
+    return {
+      authenticated: false,
+      reason: 'Account lacks POS counter permissions.',
+    };
+  }
+
+  const valid = await verifyPin(String(pin || ''), record.pinSaltHex, record.pinHashHex);
+  if (!valid) {
+    return { authenticated: false, reason: 'Invalid username or PIN.' };
+  }
+
+  await recordLocalStaffLogin(record.id);
+  const refreshed = await getLocalStaffByIdForAuth(record.id);
+  return {
+    authenticated: true,
+    staff: toSafeStaffSummary(refreshed || record),
+  };
+}
+
+/**
+ * Verifies an entered PIN against a specific active staff member record (used for idle lock unlock).
+ */
+export async function verifyLocalStaffPinById(staffId, enteredPin) {
+  const record = await getLocalStaffByIdForAuth(staffId);
+  if (!record || !record.active) {
+    return { valid: false, reason: 'Staff account is inactive or missing.' };
+  }
+  const isValid = await verifyPin(String(enteredPin || ''), record.pinSaltHex, record.pinHashHex);
+  return {
+    valid: Boolean(isValid),
+    reason: isValid ? undefined : 'Incorrect PIN. Please try again.',
+  };
+}
+
+/**
+ * Validates a saved browser session against the authoritative IndexedDB localStaff store.
+ * Clears or rejects sessions whose user was deleted, disabled, or had their role downgraded.
+ */
+export async function verifyStoredPosSession(sessionObj) {
+  if (!sessionObj || !sessionObj.staffId || !sessionObj.username) {
+    return { valid: false, reason: 'No active local session.' };
+  }
+  const record = await getLocalStaffByIdForAuth(sessionObj.staffId);
+  if (!record) {
+    return { valid: false, reason: 'Staff account no longer exists.' };
+  }
+  if (!record.active) {
+    return { valid: false, reason: 'Staff account has been disabled.' };
+  }
+  if (record.username !== sessionObj.username || record.role !== sessionObj.role) {
+    return { valid: false, reason: 'Staff account permissions changed. Please sign in again.' };
+  }
+  if (record.role !== 'MANAGER' && record.role !== 'CASHIER') {
+    return { valid: false, reason: 'Invalid POS role.' };
+  }
+  return { valid: true, staff: toSafeStaffSummary(record) };
 }

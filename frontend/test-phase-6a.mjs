@@ -344,6 +344,7 @@ async function runBrowserIndexedDbTests() {
       const mod = await import('/src/db/posDatabase.js');
       await mod.db.open();
       const verno = mod.db.verno;
+      const expectedVerno = mod.CURRENT_SCHEMA_VERSION;
       const bills = await mod.db.localBills.toArray();
       const seqs = await mod.db.billSequences.toArray();
       const settings = await mod.getLocalRestaurantSettings();
@@ -366,6 +367,7 @@ async function runBrowserIndexedDbTests() {
 
       return {
         verno,
+        expectedVerno,
         billCount: bills.length,
         uniqueUuidCount: uuids.size,
         uniqueBillNumCount: billNums.size,
@@ -380,7 +382,7 @@ async function runBrowserIndexedDbTests() {
       };
     `);
 
-    assert(migrationResult.verno === 3, `Dexie cleanly upgraded v1 -> v2 -> v3 (verno === ${migrationResult.verno})`);
+    assert(migrationResult.verno >= 3 && migrationResult.verno === migrationResult.expectedVerno, `Dexie cleanly upgraded v1 -> v2 -> v${migrationResult.verno} (verno === ${migrationResult.verno})`);
     assert(migrationResult.billCount === 4, `All 4 dirty v1 bills preserved without loss (${migrationResult.billCount})`);
     assert(migrationResult.uniqueUuidCount === 4, 'All 4 bills have distinct repaired clientUuid values');
     assert(migrationResult.uniqueBillNumCount === 4, 'All 4 bills have distinct valid billNumber values');
@@ -503,6 +505,7 @@ async function runBrowserIndexedDbTests() {
         restoredDraftLen: restoredDraft?.cart?.length || 0,
         draftClearedAfterBill: !draftAfterBill,
         backupSchemaVersion: parsedPkg.schemaVersion,
+        currentSchemaVersion: mod.CURRENT_SCHEMA_VERSION,
         restoreImportedBills: restoreRes.recordCounts.bills,
         restoreSkippedBills: restoreRes.recordCounts.skippedBills,
         restoredOldBillSnapshot: restoredOldBill ? {
@@ -533,7 +536,7 @@ async function runBrowserIndexedDbTests() {
     assert(opsResult.dbThrewConstraint, 'v3 unique index rejects raw duplicate billNumber with ConstraintError');
     assert(opsResult.billBNumber === 'TSS-20261212-0002', `Monotonic counter continues at TSS-20261212-0002 after Bill A removal (got ${opsResult.billBNumber})`);
     assert(opsResult.restoredDraftLen === 1 && opsResult.draftClearedAfterBill, 'Draft order saved to IndexedDB and cleared automatically upon bill completion');
-    assert(opsResult.backupSchemaVersion === 3, `Backup package includes schemaVersion === 3 (got ${opsResult.backupSchemaVersion})`);
+    assert(opsResult.backupSchemaVersion >= 3 && opsResult.backupSchemaVersion === opsResult.currentSchemaVersion, `Backup package includes schemaVersion === ${opsResult.currentSchemaVersion} (got ${opsResult.backupSchemaVersion})`);
     assert(opsResult.restoreImportedBills === 1 && opsResult.restoreSkippedBills === 1, 'Dirty v1 backup restore skipped conflicting row and imported 1 valid normalized bill');
     assert(opsResult.restoredOldBillValid, `Restored v1 bill normalized cleanly: ${JSON.stringify(opsResult.restoredOldBillSnapshot)}`);
     assert(opsResult.restoredItemRemappedCorrectly, 'Restored localBillItems remapped localBillId to newly assigned IndexedDB bill ID');

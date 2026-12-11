@@ -1,27 +1,25 @@
 import React, { useState, useEffect } from 'react';
-import { Outlet, Link } from 'react-router-dom';
+import { Outlet, Link, useNavigate } from 'react-router-dom';
 import {
   Monitor,
-  ArrowLeft,
   Clock,
-  Shield,
-  User as UserIcon,
   Keyboard,
   LogOut,
-  Sparkles,
+  Users,
+  User as UserIcon,
 } from 'lucide-react';
-import useAuth from '../hooks/useAuth';
+import { usePosAuth } from '../contexts/PosAuthContext';
 import LanguageToggle from '../components/common/LanguageToggle';
 import PosShortcutsModal from '../components/pos/PosShortcutsModal';
 
 /**
- * POS Desktop Terminal Layout
+ * Standalone POS Desktop Terminal Layout (Phase 6B)
  * Adheres strictly to the locked Ivory + Royal Plum + Champagne Gold design system.
- * Features live IST counter clock, active cashier/staff indicator, quick navigation,
- * and keyboard shortcuts modal.
+ * Uses PosAuthContext strictly (no dependency on Admin auth or backend).
  */
 export default function PosLayout() {
-  const { user, isAuthenticated, isAdmin, logout } = useAuth();
+  const navigate = useNavigate();
+  const { staff, isAuthenticated, isManager, logout } = usePosAuth();
   const [currentTime, setCurrentTime] = useState(new Date());
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
 
@@ -37,6 +35,7 @@ export default function PosLayout() {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
+    timeZone: 'Asia/Kolkata',
   });
 
   const formattedTime = currentTime.toLocaleTimeString('en-IN', {
@@ -44,7 +43,13 @@ export default function PosLayout() {
     minute: '2-digit',
     second: '2-digit',
     hour12: true,
+    timeZone: 'Asia/Kolkata',
   });
+
+  const handleSwitchOrLogout = () => {
+    logout();
+    navigate('/pos/login', { replace: true });
+  };
 
   return (
     <div className="h-screen w-screen flex flex-col bg-ivory text-body overflow-hidden font-sans select-none">
@@ -61,7 +66,7 @@ export default function PosLayout() {
                 THE STATION STORIES
               </span>
               <span className="text-[10px] uppercase font-semibold tracking-wider px-1.5 py-0.5 rounded bg-gold/20 text-gold-light border border-gold/30">
-                POS Terminal
+                Standalone POS
               </span>
             </div>
             <div className="text-[11px] text-ivory-200/70 flex items-center gap-2 font-mono">
@@ -69,7 +74,7 @@ export default function PosLayout() {
               <span>•</span>
               <span className="inline-flex items-center gap-1 text-emerald-400 font-sans">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                Shift Active
+                Local DB Active
               </span>
             </div>
           </div>
@@ -84,7 +89,7 @@ export default function PosLayout() {
           <span className="text-[10px] text-ivory-200/60">IST</span>
         </div>
 
-        {/* Right: Actions, Staff Badge, Navigation */}
+        {/* Right: Actions, Local Operator Badge, Switch & Logout */}
         <div className="flex items-center gap-2 sm:gap-3">
           {/* Keyboard Shortcuts Trigger */}
           <button
@@ -103,70 +108,56 @@ export default function PosLayout() {
           {/* Language Toggle */}
           <LanguageToggle className="scale-90" />
 
-          {/* Authenticated Staff Badge */}
-          {isAuthenticated && user ? (
+          {/* Authenticated Local Staff Badge */}
+          {isAuthenticated && staff ? (
             <div className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-full bg-plum-800/80 border border-gold/30 text-xs">
               <div className="w-6 h-6 rounded-full bg-gold/20 flex items-center justify-center text-gold text-[11px] font-bold">
-                {user.fullName ? user.fullName.charAt(0).toUpperCase() : user.username.charAt(0).toUpperCase()}
+                {(staff.fullName || staff.username || 'P').charAt(0).toUpperCase()}
               </div>
               <div className="text-left leading-tight pr-1">
-                <div className="text-xs font-semibold text-ivory truncate max-w-[120px]">
-                  {user.fullName || user.username}
+                <div className="text-xs font-semibold text-ivory truncate max-w-[130px]">
+                  {staff.fullName || staff.username}
                 </div>
                 <div className="text-[9px] text-gold-light flex items-center gap-1">
-                  <span>{isAdmin ? 'Admin' : 'Cashier'}</span>
-                  {user.companyCardNumber && (
-                    <>
-                      <span>•</span>
-                      <span className="font-mono text-ivory-200/80">{user.companyCardNumber}</span>
-                    </>
-                  )}
+                  <span>{isManager ? 'Manager' : 'Cashier'}</span>
+                  <span>•</span>
+                  <span className="font-mono text-ivory-200/80">@{staff.username}</span>
                 </div>
               </div>
             </div>
           ) : (
             <Link
-              to="/admin/login"
+              to="/pos/login"
               className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-plum-800/60 hover:bg-plum-800 border border-plum-700 text-xs text-ivory-200 hover:text-white transition-colors"
             >
               <UserIcon className="w-3.5 h-3.5 text-gold" />
-              <span className="text-[11px]">Staff Sign In</span>
+              <span className="text-[11px]">Operator Sign In</span>
             </Link>
           )}
 
-          {/* Admin Portal Shortcut (If user is Admin) */}
-          {isAdmin && (
-            <Link
-              to="/admin"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-gold/20 hover:bg-gold/30 text-gold-light border border-gold/40 transition-colors font-medium"
-              title="Return to Admin Management Hub"
-            >
-              <Shield className="w-3.5 h-3.5 text-gold" />
-              <span className="hidden xl:inline">Admin Hub</span>
-            </Link>
-          )}
-
-          {/* Exit POS Navigation */}
-          {isAuthenticated ? (
+          {/* Switch Cashier / Operator */}
+          {isAuthenticated && (
             <button
               type="button"
-              onClick={() => logout()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-plum-950/70 hover:bg-plum-950 text-ivory-200 hover:text-red-300 border border-plum-800 transition-colors"
-              title="Sign Out / Exit Terminal"
+              onClick={handleSwitchOrLogout}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs bg-plum-800/70 hover:bg-plum-800 text-ivory-200 hover:text-gold-light border border-plum-700/60 transition-colors cursor-pointer"
+              title="Switch Cashier / Manager"
             >
-              <LogOut className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Logout</span>
+              <Users className="w-3.5 h-3.5 text-gold" />
+              <span className="hidden xl:inline">Switch User</span>
             </button>
-          ) : (
-            <Link
-              to="/"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-plum-950/70 hover:bg-plum-950 text-ivory-200 hover:text-white border border-plum-800 transition-colors"
-              title="Exit POS to Public Website"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Exit POS</span>
-            </Link>
           )}
+
+          {/* Logout to /pos/login */}
+          <button
+            type="button"
+            onClick={handleSwitchOrLogout}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs bg-plum-950/70 hover:bg-plum-950 text-ivory-200 hover:text-red-300 border border-plum-800 transition-colors cursor-pointer"
+            title="Sign Out of POS"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Logout</span>
+          </button>
         </div>
       </header>
 
