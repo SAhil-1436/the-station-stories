@@ -13,21 +13,22 @@ Phase 6G validates end-to-end standalone PWA readiness, zero-backend route isola
 
 ## 2. Final Automated Verification Summary
 
-All suites were executed cleanly against the final codebase:
+All suites were made portable across macOS and Windows (`frontend/testHarness.mjs`, resolving paths from `import.meta.url` with `POS_TEST_BROWSER` / `CHROME_PATH` overrides and explicit `NOT RUN` handling when no Chromium executable is available) and executed cleanly from the repository root against the final codebase:
 
 | Check / Script | Command | Result | Scope Covered |
 | :--- | :--- | :--- | :--- |
-| Production Build | `cd frontend && npm run build` | Passed (`exit 0`, `2.45s`, `2558 modules`, PWA `57 entries`) | React + Vite bundle, `dist/manifest.webmanifest`, `dist/sw.js` |
-| Phase 6A Suite | `node frontend/test-phase-6a.mjs` | **58 PASSED, 0 FAILED** | Paise math, IST dates, UUIDv4, cart revalidation, v1→v5 migration, atomic IST bill counter |
+| Production Build | `cd frontend && npm run build` | Passed (`exit 0`, `2.37s`, `2558 modules`, PWA `57 entries`) | React + Vite bundle, `dist/manifest.webmanifest`, `dist/sw.js` |
+| Phase 6A Suite | `node frontend/test-phase-6a.mjs` | **58 PASSED, 0 FAILED, 0 NOT RUN** | Paise math, IST dates, UUIDv4, cart revalidation, v1→v5 migration, atomic IST bill counter |
 | Phase 6B Suite | `node frontend/test-phase-6b.mjs` | **35 PASSED, 0 FAILED** | v3→v4 migration, concurrent Manager lock, PBKDF2 PIN auth, deny-by-default data guards, `/`, `/admin` regression |
 | Phase 6C Suite | `node frontend/test-phase-6c.mjs` | **19 PASSED, 0 FAILED** | v4→v5 migration, local checkout, GST/discount snapshots, UPI/CARD verification, cancel/refund, 58mm PDF, offline UI |
 | Phase 6D Suite | `node frontend/test-phase-6d.mjs` | **11 PASSED, 0 FAILED** | IST Daily/Monthly/Yearly/Custom reports, Cashier/Item/Category breakdown, CSV/PDF export, 1-year archive |
 | Phase 6E Suite | `node frontend/test-phase-6e.mjs` | **9 PASSED, 0 FAILED** | `v2.0.0` export, SHA-256 tamper/schema check, conflict preview, v1 & full restore, Drive queue & unconfigured honesty |
 | Phase 6F Suite | `node frontend/test-phase-6f.mjs` | **14 PASSED, 0 FAILED** | ESC/POS bytes, 58mm/80mm wrap, Hindi/INR safety, mock WebUSB/Serial, mid-print disconnect, PDF fallback |
-| Phase 6G Suite | `node frontend/test-phase-6g.mjs` | **9 PASSED, 0 FAILED** | PWA manifest/SW check, secret scan, `/` & `/admin` regression, 55-item + 250-bill latency (`~3.5ms`), offline reload persistence |
-| **Combined Total** | `6A–6G` | **155 PASSED, 0 FAILED** | All software & headless Chromium paths verified |
+| Phase 6G Suite | `node frontend/test-phase-6g.mjs` | **11 PASSED, 0 FAILED, 0 NOT RUN** | Fresh `dist` build + static localhost server, Workbox SW activation (`54 precached URLs`), `/` & `/admin` regression, UI Manager setup + dish + Cash bill (`TSS-20261211-0001`), server shutdown + `offline: true` real `Page.reload()` persistence |
+| Missing Browser Guard | `CHROME_PATH=/nonexistent/browser node frontend/test-phase-6g.mjs` | **2 PASSED, 0 FAILED, 1 NOT RUN** | Verifies offline/browser checks cleanly report `NOT RUN` rather than `PASS` when browser binary is absent |
+| **Combined Total** | `6A–6G` (with browser present) | **157 PASSED, 0 FAILED** | All software, real production SW offline reload & headless Chromium paths verified |
 
-*(Note: `frontend/package.json` defines `dev`, `build`, and `preview` scripts; automated POS suites execute via Node + headless Chromium CDP using `frontend/test-phase-6a.mjs` through `frontend/test-phase-6g.mjs`.)*
+*(Note: `frontend/package.json` defines `dev`, `build`, and `preview` scripts; automated POS suites execute cleanly from repository root or `frontend/` via Node + Chromium CDP using `frontend/testHarness.mjs` and `frontend/test-phase-6a.mjs` through `frontend/test-phase-6g.mjs`.)*
 
 ---
 

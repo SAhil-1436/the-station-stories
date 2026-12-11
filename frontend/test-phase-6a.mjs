@@ -17,10 +17,12 @@
  */
 
 import { webcrypto } from 'crypto';
-import { readFileSync } from 'fs';
+import { readFileSync, mkdtempSync, rmSync } from 'fs';
 import { spawn } from 'child_process';
+import os from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { findPortableBrowserExecutable, spawnViteDevServer, waitForHttpReady } from './testHarness.mjs';
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto;
@@ -43,12 +45,12 @@ import {
 } from './src/utils/submissionLifecycle.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const TEST_VITE_PORT = 5179;
 const TEST_CDP_PORT = 9229;
 
 let passed = 0;
 let failed = 0;
+let notRun = 0;
 
 function assert(condition, message) {
   if (condition) {
@@ -164,27 +166,24 @@ assert(!checkoutSrc.includes('taxRate: 5.0'), 'Hardcoded taxRate: 5.0 removed fr
 console.log('\n--- PART B: Real Browser IndexedDB & Dexie Migration Tests ---');
 
 async function runBrowserIndexedDbTests() {
-  // Spawn Vite dev server on isolated test port
-  const viteBin = join(__dirname, 'node_modules/.bin/vite');
-  const vite = spawn(viteBin, ['--port', String(TEST_VITE_PORT), '--host', '127.0.0.1'], {
-    cwd: __dirname,
-    stdio: 'pipe',
-  });
-
-  // Wait for Vite to listen
-  for (let i = 0; i < 40; i++) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${TEST_VITE_PORT}/`);
-      if (r.ok) break;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 250));
+  const chromePath = findPortableBrowserExecutable();
+  if (!chromePath) {
+    notRun += 1;
+    console.warn('  ⚠ NOT RUN (Part B — Real Browser IndexedDB & Migration): No Chrome/Edge/Chromium executable found (set CHROME_PATH or POS_TEST_BROWSER).');
+    return;
   }
 
-  const chrome = spawn(CHROME_PATH, [
+  const userDataDir = mkdtempSync(join(os.tmpdir(), 'tss-pos-6a-'));
+  const vite = spawnViteDevServer({ port: TEST_VITE_PORT, host: '127.0.0.1' });
+
+  await waitForHttpReady(`http://127.0.0.1:${TEST_VITE_PORT}/`);
+
+  const chrome = spawn(chromePath, [
     '--headless=new',
     `--remote-debugging-port=${TEST_CDP_PORT}`,
+    '--no-sandbox',
     '--disable-gpu',
-    '--user-data-dir=/tmp/chrome-phase6a-idb-test',
+    `--user-data-dir=${userDataDir}`,
   ], { stdio: 'ignore' });
 
   let ws;
@@ -544,13 +543,14 @@ async function runBrowserIndexedDbTests() {
     try { if (ws) ws.close(); } catch {}
     try { chrome.kill('SIGKILL'); } catch {}
     try { vite.kill('SIGKILL'); } catch {}
+    try { rmSync(userDataDir, { recursive: true, force: true }); } catch {}
   }
 }
 
 await runBrowserIndexedDbTests();
 
 console.log('\n================================================================');
-console.log(`PHASE 6A TEST RESULTS: ${passed} PASSED, ${failed} FAILED`);
+console.log(`PHASE 6A TEST RESULTS: ${passed} PASSED, ${failed} FAILED, ${notRun} NOT RUN`);
 console.log('================================================================');
 
 if (failed > 0) {

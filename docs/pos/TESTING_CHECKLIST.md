@@ -7,10 +7,10 @@ Use this checklist on the **actual restaurant macOS and/or Windows counter compu
 ---
 
 ## 1. Installation & Offline Resilience
-- [ ] Open POS in Chrome or Microsoft Edge over HTTPS or `localhost` on target **macOS** / **Windows** machine.
+- [ ] Open POS in Chrome or Microsoft Edge over HTTPS or `localhost` on target **macOS** / **Windows** machine. `[Automated Chromium verified production dist offline reload on localhost; physical macOS/Windows desktop window install manual]`
 - [ ] Click **Install** (PWA desktop app icon) and verify standalone POS window opens cleanly.
-- [ ] Complete First-Time Manager setup -> verify PIN works and `/pos/login` opens without any internet or backend connection.
-- [ ] Turn Wi-Fi / Ethernet OFF -> create a menu item, ring a Cash bill, reload the installed PWA window, quit and reopen Chrome/Edge -> confirm item and bill remain persisted cleanly in IndexedDB.
+- [ ] Complete First-Time Manager setup -> verify PIN works and `/pos/login` opens without any internet or backend connection. `[Automated Verified against production dist]`
+- [ ] Turn Wi-Fi / Ethernet OFF -> create a menu item, ring a Cash bill, reload the installed PWA window, quit and reopen Chrome/Edge -> confirm item and bill remain persisted cleanly in IndexedDB. `[Service Worker offline Page.reload() with HTTP server shut down Automated Verified in Chromium; full OS quit/reboot check manual]`
 - [ ] Confirm storage persistence badge shows `Persistent Storage Active` (`navigator.storage.persist()`). `[Automated Verified in Chromium; verify persistent quota on target OS]`
 
 ## 2. Role Security & Billing Integrity

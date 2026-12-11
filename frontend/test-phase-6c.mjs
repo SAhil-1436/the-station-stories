@@ -2,6 +2,12 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  findPortableBrowserExecutable,
+  spawnViteDevServer,
+  waitForHttpReady,
+  reportBrowserUnavailableAndExit,
+} from './testHarness.mjs';
 
 /**
  * PHASE 6C AUTOMATED TEST SUITE — LOCAL-AUTHORITATIVE BILLING
@@ -39,15 +45,6 @@ console.log('================================================================');
 
 async function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
-}
-
-function findChromeBinary() {
-  const candidates = [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-  ];
-  return candidates.find((p) => fs.existsSync(p));
 }
 
 class CdpClient {
@@ -104,28 +101,18 @@ async function waitForPageLoad(cdp, targetPath, timeoutMs = 10000) {
 }
 
 async function runPhase6CTests() {
-  const chromePath = findChromeBinary();
-  if (!chromePath) throw new Error('Chrome/Chromium binary required for Phase 6C browser tests.');
+  const chromePath = findPortableBrowserExecutable();
+  if (!chromePath) {
+    reportBrowserUnavailableAndExit('PHASE 6C TEST RESULTS', { passed, failed, notRun: 1 });
+    return;
+  }
 
   const vitePort = 5181;
   const debugPort = 9231;
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tss-pos-6c-'));
 
-  const vite = spawn('npx', ['vite', '--port', String(vitePort), '--strictPort'], {
-    cwd: '/Users/sahil/Documents/Station_Stories/frontend',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Vite startup timeout')), 15000);
-    vite.stdout.on('data', (chunk) => {
-      if (chunk.toString().includes(String(vitePort))) {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
-    vite.stderr.on('data', () => {});
-  });
+  const vite = spawnViteDevServer({ port: vitePort, host: '127.0.0.1' });
+  await waitForHttpReady(`http://127.0.0.1:${vitePort}/`);
 
   const chrome = spawn(
     chromePath,
